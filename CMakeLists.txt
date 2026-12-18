@@ -1546,6 +1546,7 @@ add_library(
   src/library/recording/dlgrecording.cpp
   src/library/recording/dlgrecording.ui
   src/library/recording/recordingfeature.cpp
+  src/library/rekordbox/commentlab.cpp
   src/library/rekordbox/rekordboxfeature.cpp
   src/library/rhythmbox/rhythmboxfeature.cpp
   src/library/scanner/importfilestask.cpp
@@ -2429,6 +2430,22 @@ elseif(UNIX)
   endif()
 endif()
 
+find_package(OpenSSL QUIET COMPONENTS Crypto)
+if(OpenSSL_Crypto_FOUND)
+  target_sources(mixxx-lib PRIVATE
+    src/library/rekordbox/onelibrary.cpp
+    src/library/rekordbox/onelibrarycodec.cpp
+  )
+  target_link_libraries(mixxx-lib PRIVATE "${OPENSSL_CRYPTO_LIBRARY}")
+  set_source_files_properties(src/library/rekordbox/onelibrarycodec.cpp
+    PROPERTIES INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}")
+  set_source_files_properties(
+    src/library/rekordbox/commentlab.cpp
+    src/library/rekordbox/rekordboxfeature.cpp
+    PROPERTIES COMPILE_DEFINITIONS MIXXX_REKORDBOX_ONELIBRARY
+  )
+endif()
+
 # The mixxx executable
 find_package(Qt6 COMPONENTS Core) # For Qt Core cmake functions
 # This is the first package form the environment, if this fails give hints how to install the environment
@@ -3093,6 +3110,8 @@ if(BUILD_TESTING)
     src/test/queryutiltest.cpp
     src/test/rangelist_test.cpp
     src/test/readaheadmanager_test.cpp
+    src/test/rekordboxcomments_test.cpp
+    src/test/rekordboxexportpaths_test.cpp
     src/test/replaygaintest.cpp
     src/test/rescalertest.cpp
     src/test/rgbcolor_test.cpp
@@ -3196,6 +3215,8 @@ if(BUILD_TESTING)
     mixxx-test
     PRIVATE mixxx-lib mixxx-gitinfostore GTest::gtest GTest::gmock
   )
+  set_source_files_properties(src/test/rekordboxcomments_test.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/lib/rekordbox-metadata;${CMAKE_CURRENT_SOURCE_DIR}/lib/kaitai")
 
   if(BUILD_BENCH)
     add_compile_definitions(USE_BENCH)
@@ -3357,6 +3378,13 @@ if(NOT TARGET SQLite3::SQLite3) # CMake < 4.3
   # This will allow to use the new name while still permitting it to
   # compile with older versions of CMake.
   add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+endif()
+
+if(TARGET mixxx-test AND OpenSSL_Crypto_FOUND AND SQLite3_FOUND)
+  target_sources(mixxx-test PRIVATE
+    src/test/rekordboxonelibrary_test.cpp
+    src/test/rekordboxmodel_test.cpp)
+  target_link_libraries(mixxx-test PRIVATE SQLite3::SQLite3)
 endif()
 
 # For LOCALECOMPARE we call directly sqlite functions to the database opened by

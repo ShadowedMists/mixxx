@@ -16,6 +16,7 @@
 #include "library/dlgtrackmetadataexport.h"
 #include "library/library.h"
 #include "library/library_prefs.h"
+#include "library/rekordbox/commentlab.h"
 #include "library/searchquery.h"
 #include "library/trackcollection.h"
 #include "library/trackcollectionmanager.h"
@@ -43,6 +44,25 @@ DlgPrefLibrary::DlgPrefLibrary(
           m_pRateRangeDeck1(make_parented<ControlProxy>(
                   QStringLiteral("[Channel1]"), QStringLiteral("rateRange"), this)) {
     setupUi(this);
+    const auto writeTarget = mixxx::rekordbox::configuredWriteTarget(true);
+    if (!writeTarget.path.isEmpty()) {
+        checkBox_rekordbox_comments->setText(
+                tr("Enable experimental metadata writes to %1").arg(writeTarget.path));
+        label_4->setText(tr("Close rekordbox before editing. Each USB edit creates a local database backup. Audio tags remain unchanged."));
+    }
+    connect(checkBox_rekordbox_comments, &QCheckBox::toggled,
+            pushButton_rekordbox_comments, &QPushButton::setEnabled);
+    connect(checkBox_rekordbox_comments, &QCheckBox::toggled,
+            checkBox_rekordbox_usb_writes, &QCheckBox::setEnabled);
+    connect(pushButton_rekordbox_comments, &QPushButton::clicked, this, [this] {
+        if (!checkBox_rekordbox_comments->isChecked()) {
+            return;
+        }
+        const auto path = QFileDialog::getOpenFileName(this,
+                tr("Choose a trusted legacy Rekordbox database"), QString(),
+                tr("Legacy database (*.pdb)"));
+        mixxx::rekordbox::openCommentLab(this, path, checkBox_rekordbox_comments->isChecked());
+    });
 
     connect(pushButton_add_dir,
             &QPushButton::clicked,
@@ -325,6 +345,8 @@ void DlgPrefLibrary::slotResetToDefaults() {
     checkBox_show_banshee->setChecked(true);
     checkBox_show_itunes->setChecked(true);
     checkBox_show_traktor->setChecked(true);
+    checkBox_rekordbox_comments->setChecked(false);
+    checkBox_rekordbox_usb_writes->setChecked(false);
     checkBox_show_rekordbox->setChecked(true);
 }
 
@@ -358,6 +380,11 @@ void DlgPrefLibrary::slotUpdate() {
             ConfigKey("[Library]", "ShowITunesLibrary"), true));
     checkBox_show_traktor->setChecked(m_pConfig->getValue(
             ConfigKey("[Library]", "ShowTraktorLibrary"), true));
+    checkBox_rekordbox_comments->setChecked(m_pConfig->getValue(
+            ConfigKey("[Library]", "EnableRekordboxCommentLab"), false));
+    checkBox_rekordbox_usb_writes->setChecked(m_pConfig->getValue(
+            ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false));
+    checkBox_rekordbox_usb_writes->setEnabled(checkBox_rekordbox_comments->isChecked());
     checkBox_show_rekordbox->setChecked(m_pConfig->getValue(
             ConfigKey("[Library]", "ShowRekordboxLibrary"), true));
     checkBox_show_serato->setChecked(m_pConfig->getValue(
@@ -648,6 +675,10 @@ void DlgPrefLibrary::slotApply() {
             ConfigValue((int)checkBox_show_itunes->isChecked()));
     m_pConfig->set(ConfigKey("[Library]", "ShowTraktorLibrary"),
             ConfigValue((int)checkBox_show_traktor->isChecked()));
+    m_pConfig->set(ConfigKey("[Library]", "EnableRekordboxCommentLab"),
+            ConfigValue((int)checkBox_rekordbox_comments->isChecked()));
+    m_pConfig->set(ConfigKey("[Library]", "EnableRekordboxUsbWrites"),
+            ConfigValue((int)checkBox_rekordbox_usb_writes->isChecked()));
     m_pConfig->set(ConfigKey("[Library]", "ShowRekordboxLibrary"),
             ConfigValue((int)checkBox_show_rekordbox->isChecked()));
     m_pConfig->set(ConfigKey("[Library]", "ShowSeratoLibrary"),

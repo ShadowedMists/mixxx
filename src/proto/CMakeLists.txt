@@ -28,7 +28,12 @@ if(EMSCRIPTEN)
   target_compile_options(mixxx-proto PRIVATE -pthread)
 endif()
 
+if(MIXXX_HOST_PROTOC)
+  set(_mixxx_protoc_args PROTOC_EXE "${MIXXX_HOST_PROTOC}")
+endif()
+
 protobuf_generate(
+  ${_mixxx_protoc_args}
   LANGUAGE cpp
   TARGET mixxx-proto
   PROTOS
