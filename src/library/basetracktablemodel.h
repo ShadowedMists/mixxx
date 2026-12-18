@@ -73,7 +73,7 @@ class BaseTrackTableModel : public QAbstractTableModel, public TrackModel {
     bool setData(
             const QModelIndex& index,
             const QVariant& value,
-            int role = Qt::EditRole) final;
+            int role = Qt::EditRole) override;
 
     // Calculate the number of columns from all valid
     // column headers.

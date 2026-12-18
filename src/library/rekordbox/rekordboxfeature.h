@@ -44,13 +44,22 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
   public:
     RekordboxPlaylistModel(QObject* parent,
             TrackCollectionManager* pTrackCollectionManager,
-            QSharedPointer<BaseTrackCache> trackSource);
+            QSharedPointer<BaseTrackCache> trackSource,
+            UserSettingsPointer settings);
+    Qt::ItemFlags flags(const QModelIndex& index) const override;
+    bool setData(const QModelIndex& index,
+            const QVariant& value,
+            int role = Qt::EditRole) override;
     TrackPointer getTrack(const QModelIndex& index) const override;
     bool isColumnHiddenByDefault(int column) override;
     bool isColumnInternal(int column) override;
 
   protected:
     void initSortColumnMapping() override;
+
+  private:
+    const UserSettingsPointer m_commentSettings;
+    const QSharedPointer<BaseTrackCache> m_commentCache;
 };
 
 class RekordboxFeature : public BaseExternalLibraryFeature {

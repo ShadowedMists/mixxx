@@ -8,6 +8,7 @@
 #include <QMap>
 #include <QMessageBox>
 #include <QSettings>
+#include <QTimer>
 #include <QString>
 #include <QStringList>
 #include <QTextCodec>
@@ -19,6 +20,12 @@
 #include "library/dao/trackschema.h"
 #include "library/library.h"
 #include "library/queryutil.h"
+#include "library/rekordbox/commentlab.h"
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+#include "library/rekordbox/onelibrary.h"
+#endif
+#include "library/starrating.h"
+#include "library/rekordbox/exportpaths.h"
 #include "library/rekordbox/rekordboxconstants.h"
 #include "library/trackcollection.h"
 #include "library/trackcollectionmanager.h"
@@ -46,23 +53,21 @@ const QString kRekordboxLibraryTable = QStringLiteral("rekordbox_library");
 const QString kRekordboxPlaylistsTable = QStringLiteral("rekordbox_playlists");
 const QString kRekordboxPlaylistTracksTable = QStringLiteral("rekordbox_playlist_tracks");
 
-// depending on the filesystem of the external media, rekordbox seems
-// to store its metadata in different paths:
-const QStringList kPdbPaths = {
-        QStringLiteral("PIONEER/rekordbox/export.pdb"),  // FAT32/exFat
-        QStringLiteral(".PIONEER/rekordbox/export.pdb"), // HFS+ media
-};
 const QString kPLaylistPathDelimiter = QStringLiteral("-->");
 
-QString findRekordboxPdbPath(const QString& devicePath) {
-    const QDir deviceDir(devicePath);
-    for (const auto& pdbPath : kPdbPaths) {
-        const QFileInfo pdbFileInfo(deviceDir.filePath(pdbPath));
-        if (pdbFileInfo.exists() && pdbFileInfo.isFile()) {
-            return pdbFileInfo.filePath();
-        }
+QString findRekordboxDatabasePath(const QString& devicePath) {
+    const auto paths = mixxx::rekordbox::findExportPaths(QDir(devicePath));
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (!paths.oneLibrary.isEmpty()) {
+        return paths.oneLibrary;
     }
-    return {};
+#endif
+    if (!paths.oneLibrary.isEmpty()) {
+        qDebug() << "Rekordbox OneLibrary export detected on" << devicePath
+                 << (paths.legacy.isEmpty() ? "without a supported export.pdb"
+                                            : "using legacy export.pdb");
+    }
+    return paths.legacy;
 }
 
 enum class IDForColor : uint8_t {
@@ -102,6 +107,7 @@ bool createLibraryTable(QSqlDatabase& database, const QString& tableName) {
             " ("
             "    id INTEGER PRIMARY KEY AUTOINCREMENT,"
             "    rb_id INTEGER,"
+            "    pdb_path TEXT,"
             "    artist TEXT,"
             "    title TEXT,"
             "    album TEXT,"
@@ -207,7 +213,7 @@ QList<TreeItem*> findRekordboxDevices() {
         // drive.filePath() doesn't make any access to the filesystem and consequently
         // shorten the delay
 
-        if (!findRekordboxPdbPath(drive.filePath()).isEmpty()) {
+        if (!findRekordboxDatabasePath(drive.filePath()).isEmpty()) {
             QString displayPath = drive.filePath();
             if (displayPath.endsWith("/")) {
                 displayPath.chop(1);
@@ -240,7 +246,7 @@ QList<TreeItem*> findRekordboxDevices() {
             QDir::AllDirs | QDir::NoDotAndDotDot);
 
     foreach (QFileInfo device, devices) {
-        if (!findRekordboxPdbPath(device.filePath()).isEmpty()) {
+        if (!findRekordboxDatabasePath(device.filePath()).isEmpty()) {
             auto* pFoundDevice = new TreeItem(
                     device.fileName(),
                     QVariant(QList<QString>{device.filePath(), IS_RECORDBOX_DEVICE}));
@@ -251,7 +257,7 @@ QList<TreeItem*> findRekordboxDevices() {
     QFileInfoList devices = QDir(QStringLiteral("/Volumes")).entryInfoList(QDir::AllDirs | QDir::NoDotAndDotDot);
 
     foreach (QFileInfo device, devices) {
-        if (!findRekordboxPdbPath(device.filePath()).isEmpty()) {
+        if (!findRekordboxDatabasePath(device.filePath()).isEmpty()) {
             QList<QString> data;
             data << device.filePath();
             data << IS_RECORDBOX_DEVICE;
@@ -376,6 +382,7 @@ void insertTrack(
         QMap<uint32_t, QString>& keysMap,
         const QString& devicePath,
         const QString& device,
+        const QString& dbPath,
         int audioFilesCount) {
     int rbID = static_cast<int>(track->id());
     QString title = getText(track->title());
@@ -394,6 +401,7 @@ void insertTrack(
     QString anlzPath = devicePath + getText(track->analyze_path());
 
     query.bindValue(":rb_id", rbID);
+    query.bindValue(":pdb_path", dbPath);
     query.bindValue(":artist", artist);
     query.bindValue(":title", title);
     query.bindValue(":album", album);
@@ -466,7 +474,7 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
 
     qDebug() << "parseDeviceDB device: " << device << " devicePath: " << devicePath;
 
-    const QString dbPath = findRekordboxPdbPath(devicePath);
+    const QString dbPath = findRekordboxDatabasePath(devicePath);
 
     if (dbPath.isEmpty()) {
         return devicePath;
@@ -492,9 +500,9 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
 
     QSqlQuery query(database);
     query.prepare("INSERT INTO " + kRekordboxLibraryTable +
-            " (rb_id, artist, title, album, year,"
+            " (rb_id, pdb_path, artist, title, album, year,"
             "genre,comment,tracknumber,bpm, bitrate,duration, location,"
-            "rating,key,key_id,analyze_path,device,color) VALUES (:rb_id, :artist, "
+            "rating,key,key_id,analyze_path,device,color) VALUES (:rb_id, :pdb_path, :artist, "
             ":title, :album, :year,:genre,"
             ":comment, :tracknumber,:bpm, :bitrate,:duration, :location,"
             ":rating,:key,:key_id,:analyze_path,:device,:color)");
@@ -520,6 +528,76 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
     if (!Sandbox::canAccess(&fileInfo)) {
         return QString();
     }
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (dbPath.endsWith(QStringLiteral("exportLibrary.db"), Qt::CaseInsensitive)) {
+        QFile file(dbPath);
+        if (!file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024 * 1024) {
+            return QString();
+        }
+        const auto contents = mixxx::rekordbox::readOneLibrary(file.readAll());
+        if (!contents.valid) {
+            qWarning() << "Could not authenticate or read Rekordbox OneLibrary";
+            return QString();
+        }
+        auto root = QDir::cleanPath(devicePath);
+        if (!root.endsWith(QLatin1Char('/'))) {
+            root += QLatin1Char('/');
+        }
+        for (const auto& track : contents.tracks) {
+            const auto location = QDir::cleanPath(devicePath + track.path);
+            if (!location.startsWith(root, Qt::CaseInsensitive)) {
+                continue;
+            }
+            query.bindValue(":rb_id", track.id);
+            query.bindValue(":pdb_path", dbPath);
+            query.bindValue(":artist", track.artist);
+            query.bindValue(":title", track.title);
+            query.bindValue(":album", track.album);
+            query.bindValue(":year", track.year);
+            query.bindValue(":genre", track.genre);
+            query.bindValue(":comment", track.comment);
+            query.bindValue(":tracknumber", QString::number(track.trackNumber));
+            query.bindValue(":bpm", track.bpm100 / 100.0);
+            query.bindValue(":bitrate", track.bitrate);
+            query.bindValue(":duration", track.durationSeconds);
+            query.bindValue(":location", location);
+            query.bindValue(":rating", track.rating);
+            query.bindValue(":key", track.key);
+            query.bindValue(":key_id", static_cast<int>(KeyUtils::guessKeyFromText(track.key)));
+            query.bindValue(":analyze_path", track.analysisPath.isEmpty()
+                            ? QString()
+                            : QDir::cleanPath(devicePath + track.analysisPath));
+            query.bindValue(":device", device);
+            query.bindValue(":color", mixxx::RgbColor::toQVariant(colorFromID(0)));
+            if (!query.exec()) {
+                LOG_FAILED_QUERY(query);
+                continue;
+            }
+            const auto localId = query.lastInsertId().toInt();
+            queryInsertIntoDevicePlaylistTracks.bindValue(":track_id", localId);
+            queryInsertIntoDevicePlaylistTracks.bindValue(":position", audioFilesCount++);
+            if (!queryInsertIntoDevicePlaylistTracks.exec()) {
+                LOG_FAILED_QUERY(queryInsertIntoDevicePlaylistTracks);
+            }
+        }
+        QMap<uint32_t, QString> names;
+        QMap<uint32_t, bool> folders;
+        QMap<uint32_t, QMap<uint32_t, uint32_t>> tree;
+        QMap<uint32_t, QMap<uint32_t, uint32_t>> tracks;
+        for (const auto& playlist : contents.playlists) {
+            names.insert(playlist.id, playlist.name);
+            folders.insert(playlist.id, playlist.folder);
+            auto& children = tree[playlist.parent];
+            children.insert(children.size(), playlist.id);
+            for (auto it = playlist.tracks.cbegin(); it != playlist.tracks.cend(); ++it) {
+                tracks[playlist.id].insert(tracks[playlist.id].size() + 1, it.value());
+            }
+        }
+        buildPlaylistTree(database, deviceItem, 0, names, folders, tree, tracks, devicePath, device);
+        transaction.commit();
+        return devicePath;
+    }
+#endif
     std::ifstream ifs(dbPath.toStdString(), std::ifstream::binary);
     kaitai::kstream ks(&ifs);
 
@@ -615,6 +693,7 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
                                                 keysMap,
                                                 devicePath,
                                                 device,
+                                                dbPath,
                                                 audioFilesCount);
 
                                         audioFilesCount++;
@@ -1153,13 +1232,103 @@ void readAnalyze(TrackPointer track,
 
 RekordboxPlaylistModel::RekordboxPlaylistModel(QObject* parent,
         TrackCollectionManager* trackCollectionManager,
-        QSharedPointer<BaseTrackCache> trackSource)
+        QSharedPointer<BaseTrackCache> trackSource,
+        UserSettingsPointer settings)
         : BaseExternalPlaylistModel(parent,
                   trackCollectionManager,
                   "mixxx.db.model.rekordbox.playlistmodel",
                   kRekordboxPlaylistsTable,
                   kRekordboxPlaylistTracksTable,
-                  trackSource) {
+                  trackSource),
+          m_commentSettings(std::move(settings)),
+          m_commentCache(std::move(trackSource)) {
+}
+
+Qt::ItemFlags RekordboxPlaylistModel::flags(const QModelIndex& index) const {
+    auto result = BaseExternalPlaylistModel::flags(index);
+    if (index.isValid() && index.model() == this &&
+            (index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_COMMENT) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_RATING) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_ARTIST) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_ALBUM) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_TITLE) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_YEAR) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_TRACKNUMBER) ||
+                    index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_GENRE)) &&
+            m_commentSettings->getValue(ConfigKey("[Library]", "EnableRekordboxCommentLab"), false)) {
+        result |= Qt::ItemIsEditable;
+    }
+    return result;
+}
+
+bool RekordboxPlaylistModel::setData(
+        const QModelIndex& index, const QVariant& value, int role) {
+    if (role != Qt::EditRole || !flags(index).testFlag(Qt::ItemIsEditable)) {
+        return false;
+    }
+    const bool rating = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_RATING);
+    const bool comment = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_COMMENT);
+    const bool artist = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_ARTIST);
+    const bool album = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_ALBUM);
+    const bool title = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_TITLE);
+    const bool year = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_YEAR);
+    const bool trackNumber = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_TRACKNUMBER);
+    const bool genre = index.column() == fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_GENRE);
+    if ((!rating && !comment && !artist && !album && !genre && !title && !year && !trackNumber) ||
+            (rating && !value.canConvert<StarRating>())) {
+        return false;
+    }
+    const auto previous = index.data(Qt::EditRole).toString();
+    const auto oldRating = rating ? index.data(Qt::EditRole).value<StarRating>().starCount() : 0;
+    const auto newRating = rating ? value.value<StarRating>().starCount() : 0;
+    if ((rating && oldRating == newRating) || (!rating && value.toString() == previous)) {
+        return true;
+    }
+    const auto localId = BaseSqlTableModel::getTrackId(index);
+    const auto target = mixxx::rekordbox::configuredWriteTarget(
+            m_commentSettings->getValue(ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false));
+    const auto directory = QDir(m_commentSettings->getSettingsPath()).absoluteFilePath(
+            target.path.isEmpty() && !target.useSelectedDevice ? QStringLiteral("rekordbox-copies")
+                                                               : QStringLiteral("rekordbox-backups"));
+    QString error;
+    bool oldYearOk = false;
+    bool newYearOk = false;
+    const int oldYear = previous.toInt(&oldYearOk);
+    const int newYear = value.toString().toInt(&newYearOk);
+    const auto saved = rating
+            ? mixxx::rekordbox::saveInlineRating(m_database, localId.toVariant().toInt(),
+                      oldRating, newRating, directory, true, target, &error)
+            : trackNumber
+            ? (oldYearOk && newYearOk
+                              ? mixxx::rekordbox::saveInlineTrackNumber(m_database, localId.toVariant().toInt(),
+                                        oldYear, newYear, directory, true, target, &error)
+                              : QString())
+            : year
+            ? (oldYearOk && newYearOk
+                              ? mixxx::rekordbox::saveInlineYear(m_database, localId.toVariant().toInt(),
+                                        oldYear, newYear, directory, true, target, &error)
+                              : QString())
+            : title
+            ? mixxx::rekordbox::saveInlineTitle(m_database, localId.toVariant().toInt(),
+                      previous, value.toString(), directory, true, target, &error)
+            : (artist || album || genre)
+            ? mixxx::rekordbox::saveInlineReference(m_database, localId.toVariant().toInt(),
+                      artist ? mixxx::rekordbox::ReferenceField::Artist
+                             : album ? mixxx::rekordbox::ReferenceField::Album : mixxx::rekordbox::ReferenceField::Genre,
+                      previous, value.toString(), directory, true, target, &error)
+            : mixxx::rekordbox::saveInlineComment(m_database, localId.toVariant().toInt(),
+                      previous, value.toString(), directory, true, target, &error);
+    if (saved.isEmpty()) {
+        QTimer::singleShot(0, this, [this, error] {
+            QMessageBox::warning(nullptr, tr("Rekordbox edit"),
+                    error.isEmpty() ? tr("Could not save. Check the source, backup folder and field value.")
+                                    : error);
+        });
+        return false;
+    }
+    qInfo() << "Saved Rekordbox edit to" << saved;
+    m_commentCache->slotTracksAddedOrChanged({localId});
+    return true;
 }
 
 void RekordboxPlaylistModel::initSortColumnMapping() {
@@ -1409,9 +1578,11 @@ RekordboxFeature::RekordboxFeature(
             std::move(searchColumns),
             false);
     m_pRekordboxPlaylistModel = make_parented<RekordboxPlaylistModel>(
-            this, pLibrary->trackCollectionManager(), m_trackSource);
+            this, pLibrary->trackCollectionManager(), m_trackSource, pConfig);
 
-    m_title = tr("Rekordbox");
+    m_title = mixxx::rekordbox::configuredWriteTarget(true).path.isEmpty()
+            ? tr("Rekordbox")
+            : tr("Rekordbox [USB %1]").arg(mixxx::rekordbox::configuredWriteTarget(true).path.left(2));
 
     QSqlDatabase database = m_pTrackCollection->database();
     ScopedTransaction transaction(database);
@@ -1478,7 +1649,7 @@ RekordboxFeature::createPlaylistModelForPlaylist(const QVariant& data) {
         return {};
     }
     auto pModel = std::make_unique<RekordboxPlaylistModel>(
-            this, m_pLibrary->trackCollectionManager(), m_trackSource);
+            this, m_pLibrary->trackCollectionManager(), m_trackSource, m_pConfig);
     pModel->setPlaylist(playlists.at(0).toString());
     return pModel;
 }
@@ -1679,7 +1850,9 @@ void RekordboxFeature::onRekordboxDevicesFound() {
     }
 
     // calls a slot in the sidebarmodel such that 'isLoading' is removed from the feature title.
-    m_title = tr("Rekordbox");
+    m_title = mixxx::rekordbox::configuredWriteTarget(true).path.isEmpty()
+            ? tr("Rekordbox")
+            : tr("Rekordbox [USB %1]").arg(mixxx::rekordbox::configuredWriteTarget(true).path.left(2));
     emit featureLoadingFinished(this);
 }
 
