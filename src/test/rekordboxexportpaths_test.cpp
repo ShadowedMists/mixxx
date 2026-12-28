@@ -33,6 +33,30 @@ TEST(RekordboxExportPaths, RejectsPathsOutsideDevice) {
     EXPECT_FALSE(isDeviceMediaPath(root, QStringLiteral("/../outside.mp3")));
 }
 
+TEST(RekordboxExportPaths, SanitizesWindowsNamesAndUnicode) {
+    using namespace mixxx::rekordbox;
+    EXPECT_EQ(mediaFolderName(QStringLiteral("  con.txt  "), true), QStringLiteral("_con.txt"));
+    EXPECT_EQ(mediaFolderName(QStringLiteral("LPT9."), false), QStringLiteral("_LPT9"));
+    EXPECT_EQ(mediaFolderName(QStringLiteral(" ... "), false), QString());
+    EXPECT_EQ(mediaFolderName(QStringLiteral("Björk 東京"), true), QStringLiteral("Björk 東京"));
+    EXPECT_EQ(mediaFolderName(QStringLiteral("a/b\\c:*?"), true), QStringLiteral("a_b_c___"));
+    EXPECT_EQ(mediaFolderName({}, true), QStringLiteral("UnknownArtist"));
+    EXPECT_EQ(mediaFolderName({}, false), QStringLiteral("UnknownAlbum"));
+}
+
+TEST(RekordboxExportPaths, RejectsUnsafeOrAmbiguousMoves) {
+    using namespace mixxx::rekordbox;
+    const auto path = QStringLiteral("/Contents/Artist/Album/song.mp3");
+    EXPECT_TRUE(renamedMediaPath(path, true, QStringLiteral("Artist"),
+            QString(QChar::Null)).isEmpty());
+    EXPECT_TRUE(renamedMediaPath(QStringLiteral("/Contents/Artist/Album/../song.mp3"),
+            true, QStringLiteral("Artist"), QStringLiteral("Other")).isEmpty());
+    EXPECT_TRUE(renamedMediaPath(path, true, QStringLiteral("Artist"),
+            QStringLiteral("Artist")).isEmpty());
+    EXPECT_EQ(renamedMediaPath(path, true, QStringLiteral("Artist"), QStringLiteral("ARTIST")),
+            QStringLiteral("/Contents/ARTIST/Album/song.mp3"));
+}
+
 TEST(RekordboxExportPaths, AcceptsChildrenOfVolumeRoot) {
     using namespace mixxx::rekordbox;
     QTemporaryDir temp;

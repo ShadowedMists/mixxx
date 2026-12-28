@@ -904,6 +904,14 @@ TEST(RekordboxOneLibrary, PendingSqliteFilesBlockSavesUntilRecovery) {
         EXPECT_EQ(source.readAll(), original);
         source.close();
         ASSERT_TRUE(lateJournal.remove());
+        ASSERT_TRUE(query.exec(QStringLiteral(
+                "CREATE TEMP TRIGGER reject_edit BEFORE UPDATE ON rekordbox_library "
+                "BEGIN SELECT RAISE(FAIL, 'simulated local update failure'); END")));
+        EXPECT_TRUE(save(target).isEmpty());
+        ASSERT_TRUE(source.open(QIODevice::ReadOnly));
+        EXPECT_EQ(source.readAll(), original);
+        source.close();
+        ASSERT_TRUE(query.exec(QStringLiteral("DROP TRIGGER reject_edit")));
         EXPECT_EQ(save(target), path);
         EXPECT_TRUE(error.isEmpty());
         ASSERT_TRUE(source.open(QIODevice::ReadOnly));

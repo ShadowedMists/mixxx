@@ -4,12 +4,15 @@
 #include <limits>
 
 #include <QFile>
+#include <QEventLoop>
+#include <QFutureWatcher>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QSemaphore>
 #include <QThread>
+#include <QTimer>
 #include <QtConcurrentRun>
 #include <QtEndian>
 #include <rekordbox_pdb.h>
@@ -758,26 +761,47 @@ TEST(RekordboxComments, InlineWritesUseThreadLocalConnection) {
 
     QThreadPool workers;
     workers.setMaxThreadCount(1);
-    QSemaphore completed;
+    QSemaphore start;
     auto* mainThread = QThread::currentThread();
     auto future = QtConcurrent::run(&workers, [&] {
+        start.acquire();
         bool saved = false;
         {
             const mixxx::DbConnectionPooler connection(pool);
             if (connection.isPooling() && QThread::currentThread() != mainThread) {
                 const QSqlDatabase workerDb = mixxx::DbConnectionPooled(pool);
-                saved = !saveInlineComment(workerDb, 1, QStringLiteral("FAST"),
-                        QStringLiteral("SLOW INTRO"), folder.path(), true).isEmpty();
+                const auto first = saveInlineComment(workerDb, 1, QStringLiteral("FAST"),
+                        QStringLiteral("SLOW INTRO"), folder.path(), true);
+                const auto stale = saveInlineComment(workerDb, 1, QStringLiteral("FAST"),
+                        QStringLiteral("Z7"), folder.path(), true);
+                const auto second = saveInlineComment(workerDb, 1, QStringLiteral("SLOW INTRO"),
+                        QStringLiteral("Z7"), folder.path(), true);
+                saved = !first.isEmpty() && stale.isEmpty() && !second.isEmpty();
             }
         }
-        completed.release();
         return saved;
     });
-    completed.acquire();
+    QEventLoop loop;
+    QFutureWatcher<bool> watcher;
+    QObject::connect(&watcher, &QFutureWatcher<bool>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(future);
+    bool eventProcessed = false;
+    QTimer::singleShot(0, &loop, [&] {
+        eventProcessed = true;
+        start.release();
+    });
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(15000);
+    loop.exec();
+    start.release();
+    workers.waitForDone();
+    EXPECT_TRUE(eventProcessed);
     ASSERT_TRUE(future.result());
     ASSERT_TRUE(query.exec(QStringLiteral("SELECT comment FROM rekordbox_library WHERE id = 1")));
     ASSERT_TRUE(query.next());
-    EXPECT_EQ(query.value(0).toString(), QStringLiteral("SLOW INTRO"));
+    EXPECT_EQ(query.value(0).toString(), QStringLiteral("Z7"));
 }
 
 TEST(RekordboxComments, InlineCopiesAreCumulative) {
