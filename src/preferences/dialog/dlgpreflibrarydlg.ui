@@ -636,7 +636,17 @@
          <string>Allow experimental writes to connected Rekordbox USB libraries</string>
         </property>
         <property name="toolTip">
-         <string>Close rekordbox before editing. Each write creates a local backup.</string>
+         <string>Close rekordbox before editing.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="11" column="0">
+       <widget class="QCheckBox" name="checkBox_rekordbox_move_media">
+        <property name="text">
+         <string>Move audio files when editing artist or album on the USB</string>
+        </property>
+        <property name="toolTip">
+         <string>Experimental. Supports OneLibrary-only exports with a Contents/Artist/Album layout.</string>
         </property>
        </widget>
       </item>

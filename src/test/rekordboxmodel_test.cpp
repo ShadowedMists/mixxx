@@ -4,6 +4,7 @@
 #include "library/dao/trackschema.h"
 #include "library/basetrackcache.h"
 #include "library/starrating.h"
+#include "library/treeitem.h"
 #include "library/tabledelegates/stareditor.h"
 #include "widget/wtracktableview.h"
 #include "test/librarytest.h"
@@ -27,6 +28,63 @@ namespace {
 
 class RekordboxModelTest : public LibraryTest {
 };
+
+TEST_F(RekordboxModelTest, ImportsOneLibraryAfterPendingJournalClears) {
+    QTemporaryDir folder;
+    ASSERT_TRUE(folder.isValid());
+    ASSERT_TRUE(QDir(folder.path()).mkpath(QStringLiteral("PIONEER/rekordbox")));
+    const auto path = folder.filePath(QStringLiteral("PIONEER/rekordbox/exportLibrary.db"));
+    const auto original = mixxx::rekordbox::test::exampleOneLibrary(
+            folder.filePath(QStringLiteral("fixture.sqlite")));
+    ASSERT_FALSE(original.isEmpty());
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(file.write(original), original.size());
+    file.close();
+
+    auto db = dbConnection();
+    ASSERT_TRUE(mixxx::rekordbox::createDeviceTables(db));
+    TreeItem device(QStringLiteral("Test"), QVariantList{folder.path()});
+    QFile journal(path + QStringLiteral("-journal"));
+    ASSERT_TRUE(journal.open(QIODevice::WriteOnly));
+    journal.close();
+    EXPECT_TRUE(mixxx::rekordbox::importDevice(db, &device).isEmpty());
+    EXPECT_FALSE(device.hasChildren());
+    QSqlQuery query(db);
+    ASSERT_TRUE(query.exec(QStringLiteral("SELECT count(*) FROM rekordbox_playlists")));
+    ASSERT_TRUE(query.next());
+    EXPECT_EQ(query.value(0).toInt(), 0);
+    query.finish();
+    ASSERT_TRUE(journal.remove());
+    ASSERT_EQ(mixxx::rekordbox::importDevice(db, &device), folder.path());
+    ASSERT_EQ(device.childRows(), 1);
+    EXPECT_EQ(device.child(0)->getLabel(), QStringLiteral("Set"));
+    ASSERT_EQ(device.child(0)->childRows(), 1);
+    EXPECT_EQ(device.child(0)->child(0)->getLabel(), QStringLiteral("Opening"));
+    const auto folderData = device.child(0)->getData().toList();
+    const auto playlistData = device.child(0)->child(0)->getData().toList();
+    EXPECT_EQ(folderData.value(2).toUInt(), 1u);
+    EXPECT_TRUE(folderData.value(3).toBool());
+    EXPECT_EQ(playlistData.value(2).toUInt(), 2u);
+    EXPECT_FALSE(playlistData.value(3).toBool());
+    ASSERT_TRUE(query.exec(QStringLiteral(
+            "SELECT l.rb_id,l.location,l.analyze_path FROM rekordbox_playlist_tracks t "
+            "JOIN rekordbox_playlists p ON p.id=t.playlist_id "
+            "LEFT JOIN rekordbox_library l ON l.id=t.track_id "
+            "WHERE p.name LIKE '%-->Set-->Opening' ORDER BY t.position")));
+    ASSERT_TRUE(query.next());
+    EXPECT_EQ(query.value(0).toInt(), 1);
+    EXPECT_EQ(query.value(1).toString(), folder.filePath(QStringLiteral("Contents/first.mp3")));
+    EXPECT_EQ(query.value(2).toString(), folder.filePath(QStringLiteral("PIONEER/first.dat")));
+    ASSERT_TRUE(query.next());
+    EXPECT_EQ(query.value(0).toInt(), 2);
+    EXPECT_TRUE(query.value(2).isNull());
+    ASSERT_TRUE(query.next());
+    EXPECT_EQ(query.value(0).toInt(), 1);
+    EXPECT_FALSE(query.next());
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), original);
+}
 
 TEST_F(RekordboxModelTest, EditsThroughThePlaylistModel) {
     const auto usbPath = qEnvironmentVariable("MIXXX_TEST_REKORDBOX_WRITABLE_EXPORT");

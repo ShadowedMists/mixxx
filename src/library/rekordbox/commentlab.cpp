@@ -1,14 +1,16 @@
 #include "library/rekordbox/commentlab.h"
-#ifdef MIXXX_REKORDBOX_ONELIBRARY
 #include "library/rekordbox/onelibrary.h"
-#endif
+
+#include "library/rekordbox/exportpaths.h"
+#include "library/rekordbox/mediapath.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
-#include <QCryptographicHash>
+#include <memory>
+#include <mutex>
 #include <QSaveFile>
 #include <QLockFile>
-#include <QDateTime>
 #include <QFileInfo>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -326,6 +328,51 @@ QByteArray editTitle(const QByteArray& data, quint32 id, const QString& value, b
     return editStringField(data, id, value, enabled, true);
 }
 
+namespace {
+bool readReferenceName(const QByteArray& data, qsizetype row, bool artist, bool album,
+        QString* name, qsizetype* writablePosition = nullptr) {
+    const auto limit = rowLimit(data, row);
+    auto pos = row + 4;
+    bool writable = true;
+    if (artist || album) {
+        const auto search = row + (artist ? 8 : 20);
+        const auto size = stringSizeAt(data, search, limit);
+        if (!size || search + size >= limit) {
+            return false;
+        }
+        const auto offset = search + size;
+        if (artist && qFromLittleEndian<quint16>(data.constData() + row) == 0x64) {
+            if (offset + 3 > limit) {
+                return false;
+            }
+            pos = row + qFromLittleEndian<quint16>(data.constData() + offset + 1);
+            if (pos < offset + 3) {
+                return false;
+            }
+        } else {
+            pos = row + quint8(data.at(offset));
+            if (pos <= offset || pos >= limit || pos > offset + 4 ||
+                    !std::all_of(data.cbegin() + offset + 1, data.cbegin() + pos,
+                            [](char c) { return c == 0; })) {
+                return false;
+            }
+        }
+        writable = size == 1;
+    }
+    const auto length = stringSizeAt(data, pos, limit);
+    if (!length) {
+        return false;
+    }
+    kaitai::kstream stream(data.mid(pos, length).toStdString());
+    Pdb::device_sql_string_t value(&stream);
+    *name = decode(&value);
+    if (writablePosition && writable) {
+        *writablePosition = pos;
+    }
+    return true;
+}
+}
+
 QByteArray editReference(const QByteArray& data,
         quint32 id,
         ReferenceField field,
@@ -399,22 +446,15 @@ QByteArray editReference(const QByteArray& data,
                                         ? static_cast<Pdb::artist_row_t*>(row->body())->id()
                                         : album ? static_cast<Pdb::album_row_t*>(row->body())->id()
                                                 : static_cast<Pdb::genre_row_t*>(row->body())->id();
-                                const auto name = artist
-                                        ? decode(static_cast<Pdb::artist_row_t*>(row->body())->name())
-                                        : album ? decode(static_cast<Pdb::album_row_t*>(row->body())->name())
-                                                : decode(static_cast<Pdb::genre_row_t*>(row->body())->name());
-                                if (names.contains(key)) {
+                                const auto base = qsizetype(index) * 4096 + row->row_base();
+                                QString name;
+                                qsizetype namePos = -1;
+                                if (names.contains(key) ||
+                                        !readReferenceName(data, base, artist, album, &name, &namePos)) {
                                     return {};
                                 }
                                 names.insert(key, name);
-                                const auto offset = artist
-                                        ? (static_cast<Pdb::artist_row_t*>(row->body())->subtype() == 0x64
-                                                          ? static_cast<Pdb::artist_row_t*>(row->body())->ofs_name_far()
-                                                          : static_cast<Pdb::artist_row_t*>(row->body())->ofs_name_near())
-                                        : album ? static_cast<Pdb::album_row_t*>(row->body())->ofs_name() : 4;
-                                const auto namePos = qsizetype(index) * 4096 + row->row_base() + offset;
-                                if (namePos >= qsizetype(index) * 4096 + 40 &&
-                                        namePos < qsizetype(index) * 4096 + 4060) {
+                                if (namePos >= 0) {
                                     namePositions.insert(key, namePos);
                                     nameRows.insert(key, qsizetype(index) * 4096 + row->row_base());
                                 }
@@ -468,6 +508,247 @@ QByteArray editReference(const QByteArray& data,
     auto edited = data;
     qToLittleEndian(newReference, edited.data() + position);
     return edited;
+}
+
+namespace {
+struct LegacyTrackReferences {
+    QString path;
+    std::array<QString, 3> names;
+    bool operator==(const LegacyTrackReferences&) const = default;
+};
+
+bool readLegacyReferences(const QByteArray& data, QMap<quint32, LegacyTrackReferences>* result) {
+    if (readComments(data).isEmpty()) {
+        return false;
+    }
+    QMap<quint32, std::array<quint32, 3>> ids;
+    std::array<QMap<quint32, QString>, 3> names;
+    QSet<int> types;
+    try {
+        kaitai::kstream stream(data.toStdString());
+        Pdb db(&stream);
+        for (auto* table : *db.tables()) {
+            const auto type = table->type();
+            int field = -1;
+            if (type == Pdb::PAGE_TYPE_ARTISTS) {
+                field = 0;
+            } else if (type == Pdb::PAGE_TYPE_ALBUMS) {
+                field = 1;
+            } else if (type == Pdb::PAGE_TYPE_GENRES) {
+                field = 2;
+            } else if (type != Pdb::PAGE_TYPE_TRACKS) {
+                continue;
+            }
+            if (types.contains(static_cast<int>(type))) {
+                return false;
+            }
+            types.insert(static_cast<int>(type));
+            QSet<quint32> visited;
+            auto* ref = table->first_page();
+            for (;;) {
+                const auto index = ref->index();
+                if (!index || index >= data.size() / 4096 || visited.contains(index)) {
+                    return false;
+                }
+                visited.insert(index);
+                auto* page = ref->body();
+                if (page->page_index() != index || page->type() != type) {
+                    return false;
+                }
+                if (page->is_data_page()) {
+                    for (auto* group : *page->row_groups()) {
+                        for (auto* row : *group->rows()) {
+                            if (!row->present()) {
+                                continue;
+                            }
+                            if (field < 0) {
+                                auto* track = static_cast<Pdb::track_row_t*>(row->body());
+                                if (ids.contains(track->id())) {
+                                    return false;
+                                }
+                                ids.insert(track->id(), {track->artist_id(), track->album_id(), track->genre_id()});
+                                result->insert(track->id(), {decode(track->file_path()), {}});
+                            } else {
+                                const auto id = field == 0 ? static_cast<Pdb::artist_row_t*>(row->body())->id()
+                                        : field == 1 ? static_cast<Pdb::album_row_t*>(row->body())->id()
+                                                     : static_cast<Pdb::genre_row_t*>(row->body())->id();
+                                if (names[field].contains(id)) {
+                                    return false;
+                                }
+                                QString name;
+                                if (!readReferenceName(data, qsizetype(index) * 4096 + row->row_base(),
+                                            field == 0, field == 1, &name)) {
+                                    return false;
+                                }
+                                names[field].insert(id, name);
+                            }
+                        }
+                    }
+                }
+                if (index == table->last_page()->index()) {
+                    break;
+                }
+                ref = page->next_page();
+            }
+        }
+        for (auto it = ids.cbegin(); it != ids.cend(); ++it) {
+            for (int field = 0; field < 3; ++field) {
+                const auto id = it.value()[field];
+                if (id && !names[field].contains(id)) {
+                    return false;
+                }
+                if (id) {
+                    (*result)[it.key()].names[field] = names[field].value(id);
+                }
+            }
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+    return !ids.isEmpty();
+}
+
+QString normalizedDevicePath(QString path) {
+    path.replace(QChar('\\'), QChar('/'));
+    if (path.isEmpty() || path.contains(QChar::Null) || path.contains(QChar(':')) ||
+            path.split(QChar('/')).contains(QStringLiteral(".."))) {
+        return {};
+    }
+    if (!path.startsWith(QChar('/'))) {
+        path.prepend(QChar('/'));
+    }
+    return QDir::cleanPath(path);
+}
+}
+
+QString legacyMediaPath(const QByteArray& data, quint32 id) {
+    QMap<quint32, LegacyTrackReferences> tracks;
+    return readLegacyReferences(data, &tracks) ? tracks.value(id).path : QString{};
+}
+
+QByteArray editLegacyMediaPath(const QByteArray& data, quint32 id,
+        const QString& previous, const QString& value) {
+    const auto encoded = encodeString(value);
+    if (previous.isEmpty() || value.isEmpty() || previous == value || encoded.isEmpty() ||
+            normalizedDevicePath(previous).isEmpty() || normalizedDevicePath(value).isEmpty()) {
+        return {};
+    }
+    auto expected = QMap<quint32, LegacyTrackReferences>{};
+    if (!readLegacyReferences(data, &expected) || !expected.contains(id) ||
+            expected.value(id).path != previous) {
+        return {};
+    }
+    qsizetype row = -1;
+    try {
+        kaitai::kstream stream(data.toStdString());
+        Pdb db(&stream);
+        for (auto* table : *db.tables()) {
+            if (table->type() != Pdb::PAGE_TYPE_TRACKS) {
+                continue;
+            }
+            auto* ref = table->first_page();
+            QSet<quint32> visited;
+            for (;;) {
+                const auto index = ref->index();
+                if (!index || index >= data.size() / 4096 || visited.contains(index)) {
+                    return {};
+                }
+                visited.insert(index);
+                auto* page = ref->body();
+                if (page->page_index() != index || page->type() != table->type()) {
+                    return {};
+                }
+                if (page->is_data_page()) {
+                    for (auto* group : *page->row_groups()) {
+                        for (auto* entry : *group->rows()) {
+                            if (entry->present() &&
+                                    static_cast<Pdb::track_row_t*>(entry->body())->id() == id) {
+                                if (row >= 0) {
+                                    return {};
+                                }
+                                row = qsizetype(index) * 4096 + entry->row_base();
+                            }
+                        }
+                    }
+                }
+                if (index == table->last_page()->index()) {
+                    break;
+                }
+                ref = page->next_page();
+            }
+        }
+    } catch (const std::exception&) {
+        return {};
+    }
+    const auto limit = rowLimit(data, row);
+    if (row < 0 || limit < row + 136) {
+        return {};
+    }
+    const auto offset = qFromLittleEndian<quint16>(data.constData() + row + 134);
+    const auto pos = row + offset;
+    const auto length = stringSizeAt(data, pos, limit);
+    if (offset < 136 || !length || encoded.size() > limit - pos ||
+            !std::all_of(data.cbegin() + pos + length,
+                    data.cbegin() + pos + std::max(length, encoded.size()),
+                    [](char c) { return c == 0; })) {
+        return {};
+    }
+    auto edited = data;
+    std::fill(edited.begin() + pos, edited.begin() + pos + std::max(length, encoded.size()), 0);
+    edited.replace(pos, encoded.size(), encoded);
+    expected[id].path = value;
+    QMap<quint32, LegacyTrackReferences> actual;
+    return readLegacyReferences(edited, &actual) && actual == expected ? edited : QByteArray{};
+}
+
+LegacyReferenceRepair repairLegacyReferences(const QByteArray& legacy,
+        const OneLibraryContents& contents) {
+    QMap<quint32, LegacyTrackReferences> expected;
+    if (!contents.valid || !readLegacyReferences(legacy, &expected)) {
+        return {};
+    }
+    const std::array<ReferenceField, 3> fields{
+            ReferenceField::Artist, ReferenceField::Album, ReferenceField::Genre};
+    const std::array<QString, 3> labels{
+            QObject::tr("artist"), QObject::tr("album"), QObject::tr("genre")};
+    QSet<quint32> seen;
+    QByteArray repaired = legacy;
+    QStringList changes;
+    for (const auto& track : contents.tracks) {
+        if (seen.contains(track.id)) {
+            return {};
+        }
+        seen.insert(track.id);
+        auto it = expected.find(track.id);
+        if (it == expected.end()) {
+            continue;
+        }
+        const auto path = normalizedDevicePath(track.path);
+        if (path.isEmpty() || path != normalizedDevicePath(it->path)) {
+            return {};
+        }
+        const std::array<QString, 3> desired{track.artist, track.album, track.genre};
+        for (int field = 0; field < 3; ++field) {
+            const auto previous = it->names[field];
+            if (previous == desired[field]) {
+                continue;
+            }
+            auto updated = editReference(repaired, track.id, fields[field], previous, desired[field], true);
+            if (updated.isEmpty()) {
+                return {};
+            }
+            repaired = std::move(updated);
+            changes.push_back(QObject::tr("Track %1 (%2), %3: %4 → %5")
+                                      .arg(track.id)
+                                      .arg(track.title, labels[field], previous, desired[field]));
+            it->names[field] = desired[field];
+        }
+    }
+    QMap<quint32, LegacyTrackReferences> actual;
+    if (!readLegacyReferences(repaired, &actual) || actual != expected) {
+        return {};
+    }
+    return {true, repaired, changes};
 }
 
 enum class NumberField { Rating, Year, TrackNumber };
@@ -649,11 +930,49 @@ WriteTarget configuredWriteTarget(bool allowSelectedDevice) {
     }, rekordboxIsClosed};
 }
 
+WriteTarget playlistWriteTarget(const QString& path, bool enabled) {
+    const auto cleanPath = QDir::cleanPath(path);
+    if (!enabled || cleanPath.size() < 3 || !cleanPath.at(0).isLetter() ||
+            cleanPath.mid(1).compare(QStringLiteral(":/PIONEER/rekordbox/exportLibrary.db"),
+                    Qt::CaseInsensitive) != 0) {
+        return {};
+    }
+#ifdef Q_OS_WIN
+    const auto configured = configuredWriteTarget(true);
+    if (!configured.useSelectedDevice && configured.path.compare(cleanPath, Qt::CaseInsensitive) != 0) {
+        return {};
+    }
+    struct DeviceIdentity {
+        std::mutex mutex;
+        WriteTarget target;
+    };
+    auto identity = std::make_shared<DeviceIdentity>();
+    return {cleanPath, [identity, cleanPath, configured] {
+                std::lock_guard<std::mutex> lock(identity->mutex);
+                if (configured.matchesDevice && !configured.matchesDevice()) {
+                    return false;
+                }
+                if (identity->target.path.isEmpty()) {
+                    identity->target = selectedWriteTarget(cleanPath);
+                }
+                return identity->target.matchesDevice && identity->target.matchesDevice();
+            },
+            rekordboxIsClosed};
+#else
+    return {};
+#endif
+}
+
 namespace {
 bool matchesFile(const QString& path, const QByteArray& expected) {
     QFile file(path);
     return file.open(QIODevice::ReadOnly) && file.size() == expected.size() &&
             file.readAll() == expected && file.error() == QFileDevice::NoError;
+}
+
+bool hasPendingChanges(const QString& path) {
+    return path.endsWith(QStringLiteral(".db"), Qt::CaseInsensitive) &&
+            hasOneLibrarySidecars(path);
 }
 
 bool replaceVerifiedSource(const WriteTarget& target,
@@ -665,16 +984,143 @@ bool replaceVerifiedSource(const WriteTarget& target,
     file.setDirectWriteFallback(false);
     return file.open(QIODevice::WriteOnly) && file.write(newData) == newData.size() &&
             file.flush() && target.matchesDevice() && matchesFile(target.path, oldData) &&
-            file.commit();
+            !hasPendingChanges(target.path) && file.commit();
 }
 
-QString digest(const QByteArray& data) {
-    return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
+bool persistVerifiedSource(const WriteTarget& target, const QByteArray& bytes,
+        const QByteArray& edited, const std::function<bool()>& updateLocal, QString* error) {
+    if (target.readyToWrite && !target.readyToWrite()) {
+        if (error) {
+            *error = QObject::tr("rekordbox opened during the save. No USB changes were made.");
+        }
+        return false;
+    }
+    if (hasPendingChanges(target.path)) {
+        if (error) {
+            *error = QObject::tr("OneLibrary has pending SQLite files. Close rekordbox, "
+                                "let it finish saving, then reload the device before editing.");
+        }
+        return false;
+    }
+    if (!replaceVerifiedSource(target, bytes, edited)) {
+        if (error) {
+            *error = QObject::tr("USB replacement failed. Verify the device before retrying.");
+        }
+        return false;
+    }
+    if (target.matchesDevice() && matchesFile(target.path, edited) && !hasPendingChanges(target.path) &&
+            (!updateLocal || updateLocal())) {
+        qInfo() << "Verified Rekordbox USB edit.";
+        return true;
+    }
+    const bool restored = target.matchesDevice() && !hasPendingChanges(target.path) &&
+            (matchesFile(target.path, bytes) ||
+                    (replaceVerifiedSource(target, edited, bytes) && matchesFile(target.path, bytes)));
+    if (error && (!restored || error->isEmpty())) {
+        *error = restored ? QObject::tr("Save failed. The original database was restored.")
+                          : QObject::tr("Could not verify rollback. Stop using this drive and check the database.");
+    }
+    return false;
 }
 }
 }
 
 namespace mixxx::rekordbox {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+LegacyReview prepareLegacyReview(const WriteTarget& target) {
+    if (target.path.isEmpty() || !target.matchesDevice || !target.matchesDevice() ||
+            !target.readyToWrite || !target.readyToWrite() || hasPendingChanges(target.path)) {
+        return {};
+    }
+    const auto read = [](const QString& path, qint64 limit) -> QByteArray {
+        const QFileInfo info(path);
+        QFile file(path);
+        if (info.isSymLink() || info.canonicalFilePath().compare(path, Qt::CaseInsensitive) != 0 ||
+                !file.open(QIODevice::ReadOnly) || file.size() > limit) {
+            return {};
+        }
+        const auto bytes = file.read(limit + 1);
+        return file.error() == QFileDevice::NoError && bytes.size() == file.size() &&
+                        bytes.size() <= limit ? bytes : QByteArray{};
+    };
+    LegacyReview review;
+    review.original = read(QFileInfo(target.path).dir().filePath(QStringLiteral("export.pdb")), 32 * 1024 * 1024);
+    review.library = read(target.path, 256 * 1024 * 1024);
+    review.plan = repairLegacyReferences(review.original, readOneLibrary(review.library));
+    return review;
+}
+
+bool saveLegacyReview(const WriteTarget& target, const LegacyReview& review,
+        const QString& directory, QString* error) {
+    const auto fail = [&] {
+        if (error) {
+            *error = QObject::tr("The library is busy or changed during review. Reload the device and try again.");
+        }
+        return false;
+    };
+    if (!review.plan.valid || !target.matchesDevice || !target.readyToWrite) {
+        return fail();
+    }
+    auto legacy = target;
+    legacy.path = QFileInfo(target.path).dir().filePath(QStringLiteral("export.pdb"));
+    QLockFile lock(QDir(directory).filePath(QStringLiteral("write.lock")));
+    const auto unchanged = [&] {
+        return target.matchesDevice() && target.readyToWrite() && !hasPendingChanges(target.path) &&
+                matchesFile(target.path, review.library);
+    };
+    if (!QDir().mkpath(directory) || !lock.tryLock(0) || !unchanged() ||
+            !matchesFile(legacy.path, review.original)) {
+        return fail();
+    }
+    return persistVerifiedSource(legacy, review.original, review.plan.repaired, unchanged, error);
+}
+#endif
+
+bool savePlaylistChanges(const WriteTarget& target, const QByteArray& original,
+        const QByteArray& edited, const QString& settingsDirectory, QString* error) {
+    if (error) {
+        error->clear();
+    }
+    const auto fail = [&](const QString& message) {
+        if (error) {
+            *error = message;
+        }
+        return false;
+    };
+    if (target.path.isEmpty() || !target.path.endsWith(QStringLiteral(".db"), Qt::CaseInsensitive) ||
+            !QDir::isAbsolutePath(target.path) || QFileInfo(target.path).isSymLink() ||
+            QFileInfo(target.path).canonicalFilePath().compare(target.path, Qt::CaseInsensitive) != 0 ||
+            !target.matchesDevice || !target.matchesDevice() || !target.readyToWrite ||
+            !target.readyToWrite()) {
+        return fail(QObject::tr("The authorized USB device is unavailable or rekordbox is open."));
+    }
+    if (settingsDirectory.isEmpty() || !QDir::isAbsolutePath(settingsDirectory) ||
+            !QDir().mkpath(settingsDirectory)) {
+        return fail(QObject::tr("The local working directory could not be created."));
+    }
+    QLockFile lock(QDir(settingsDirectory).filePath(QStringLiteral("write.lock")));
+    if (!lock.tryLock(0)) {
+        return fail(QObject::tr("The library is busy. Try again after the current save finishes."));
+    }
+    if (hasPendingChanges(target.path)) {
+        return fail(QObject::tr("OneLibrary has pending SQLite files. Close rekordbox, "
+                               "let it finish saving, then reload the device before editing."));
+    }
+    if (original.isEmpty() || edited.isEmpty() || original == edited ||
+            original.size() > 256 * 1024 * 1024 || edited.size() > 256 * 1024 * 1024 ||
+            !matchesFile(target.path, original)) {
+        return fail(QObject::tr("The USB database changed. Reload the device before editing."));
+    }
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (!readOneLibrary(original).valid || !readOneLibrary(edited).valid) {
+        return fail(QObject::tr("The OneLibrary database could not be validated."));
+    }
+#else
+    return fail(QObject::tr("OneLibrary editing is unavailable in this build."));
+#endif
+    return persistVerifiedSource(target, original, edited, {}, error);
+}
+
 static QString saveInlineField(const QSqlDatabase& database,
         int localId,
         const QString& previous,
@@ -710,6 +1156,7 @@ static QString saveInlineField(const QSqlDatabase& database,
     auto target = requestedTarget;
     if (target.useSelectedDevice) {
         target = selectedWriteTarget(path);
+        target.moveMedia = requestedTarget.moveMedia;
         if (target.path.isEmpty()) {
             if (error) {
                 *error = QObject::tr("The selected library is not a supported removable USB export.");
@@ -734,6 +1181,19 @@ static QString saveInlineField(const QSqlDatabase& database,
         }
         return {};
     }
+    const auto checkPendingChanges = [&] {
+        if (!hasPendingChanges(path)) {
+            return false;
+        }
+        if (error) {
+            *error = QObject::tr("OneLibrary has pending SQLite files. Close rekordbox, "
+                                 "let it finish saving, then reload the device before editing.");
+        }
+        return true;
+    };
+    if (checkPendingChanges()) {
+        return {};
+    }
     QFile source(path);
     const bool oneLibrary = path.endsWith(QStringLiteral(".db"), Qt::CaseInsensitive);
     if (!source.open(QIODevice::ReadOnly) || source.size() > (oneLibrary ? 256 : 32) * 1024 * 1024) {
@@ -744,11 +1204,15 @@ static QString saveInlineField(const QSqlDatabase& database,
         return {};
     }
     source.close();
+    if (checkPendingChanges()) {
+        return {};
+    }
     bool matches = false;
 #ifdef MIXXX_REKORDBOX_ONELIBRARY
+    OneLibraryContents oneLibraryContents;
     if (oneLibrary) {
-        const auto contents = readOneLibrary(bytes);
-        for (const auto& track : contents.tracks) {
+        oneLibraryContents = readOneLibrary(bytes);
+        for (const auto& track : oneLibraryContents.tracks) {
             if (track.id == id && track.title == title &&
                     (column != QStringLiteral("comment") || track.comment == previous)) {
                 matches = true;
@@ -772,12 +1236,142 @@ static QString saveInlineField(const QSqlDatabase& database,
     bool oldOk = false, newOk = false;
     const int oldRating = previous.toInt(&oldOk), newRating = value.toInt(&newOk);
     QByteArray edited;
+    QString oldMediaPath;
+    QString newMediaPath;
+    QString oldFile;
+    QString newFile;
+    QDir mediaRoot;
+    WriteTarget legacyTarget;
+    QByteArray legacyBytes;
+    QByteArray legacyEdited;
+    const bool moveRequested = direct && target.moveMedia &&
+            (column == QStringLiteral("artist") || column == QStringLiteral("album"));
+    if (moveRequested && !oneLibrary) {
+        oldMediaPath = legacyMediaPath(bytes, id);
+        QMap<quint32, LegacyTrackReferences> tracks;
+        if (!readLegacyReferences(bytes, &tracks)) {
+            return {};
+        }
+        for (auto it = tracks.cbegin(); it != tracks.cend(); ++it) {
+            if (it.key() != id && normalizedDevicePath(it->path).compare(
+                        normalizedDevicePath(oldMediaPath), Qt::CaseInsensitive) == 0) {
+                if (error) {
+                    *error = QObject::tr("Another track uses the same audio file. The file was not moved.");
+                }
+                return {};
+            }
+        }
+    }
 #ifdef MIXXX_REKORDBOX_ONELIBRARY
     if (oneLibrary) {
-        edited = editOneLibrary(bytes, id, column, previous, value);
+        if (moveRequested) {
+            for (const auto& track : oneLibraryContents.tracks) {
+                if (track.id == id) {
+                    oldMediaPath = track.path;
+                    break;
+                }
+            }
+            for (const auto& track : oneLibraryContents.tracks) {
+                if (track.id != id && track.path.compare(oldMediaPath, Qt::CaseInsensitive) == 0) {
+                    if (error) {
+                        *error = QObject::tr("Another track uses the same audio file. The file was not moved.");
+                    }
+                    return {};
+                }
+            }
+        }
+    }
+#endif
+    if (moveRequested) {
+            newMediaPath = renamedMediaPath(oldMediaPath, column == QStringLiteral("artist"), previous, value);
+            mediaRoot = QFileInfo(path).dir();
+            if (!mediaRoot.cdUp() || !mediaRoot.cdUp() || newMediaPath.isEmpty()) {
+                if (error) {
+                    *error = QObject::tr("The track does not use the supported Contents/Artist/Album layout.");
+                }
+                return {};
+            }
+            const auto exports = findExportPaths(mediaRoot);
+            if (!oneLibrary && !exports.oneLibrary.isEmpty()) {
+                if (error) {
+                    *error = QObject::tr("This device also contains OneLibrary. Open it in a build with OneLibrary support to move files.");
+                }
+                return {};
+            }
+            if (oneLibrary) {
+                const auto legacyPath = exports.legacy;
+                if (!legacyPath.isEmpty()) {
+                    legacyTarget = target;
+                    legacyTarget.path = legacyPath;
+                    QFile legacyFile(legacyPath);
+                    if (QFileInfo(legacyPath).isSymLink() || !legacyFile.open(QIODevice::ReadOnly) ||
+                            legacyFile.size() > 32 * 1024 * 1024) {
+                        return {};
+                    }
+                    legacyBytes = legacyFile.readAll();
+                    if (legacyBytes.size() != legacyFile.size()) {
+                        return {};
+                    }
+                    legacyFile.close();
+                    const auto legacyPathValue = legacyMediaPath(legacyBytes, id);
+                    if (normalizedDevicePath(legacyPathValue) != normalizedDevicePath(oldMediaPath)) {
+                        if (error) {
+                            *error = QObject::tr("The legacy and OneLibrary track paths disagree. Reload the device.");
+                        }
+                        return {};
+                    }
+                    auto legacyNewPath = newMediaPath;
+                    if (!legacyPathValue.startsWith(QLatin1Char('/'))) {
+                        legacyNewPath.remove(0, legacyNewPath.startsWith(QLatin1Char('/')) ? 1 : 0);
+                    } else if (!legacyNewPath.startsWith(QLatin1Char('/'))) {
+                        legacyNewPath.prepend(QLatin1Char('/'));
+                    }
+                    if (legacyPathValue.contains(QLatin1Char('\\'))) {
+                        legacyNewPath.replace(QLatin1Char('/'), QLatin1Char('\\'));
+                    }
+                    legacyEdited = editLegacyMediaPath(legacyBytes, id, legacyPathValue, legacyNewPath);
+                    const auto field = column == QStringLiteral("artist") ? ReferenceField::Artist : ReferenceField::Album;
+                    legacyEdited = editReference(legacyEdited, id, field, previous, value, true);
+                    if (legacyEdited.isEmpty()) {
+                        if (error) {
+                            *error = QObject::tr("The legacy export cannot safely represent this edit within its existing rows.");
+                        }
+                        return {};
+                    }
+                }
+            }
+            oldFile = resolveOneLibraryPath(mediaRoot, oldMediaPath);
+            newFile = resolveOneLibraryPath(mediaRoot, newMediaPath);
+            if (!isDeviceMediaPath(mediaRoot, oldMediaPath) || !isDeviceMediaPath(mediaRoot, newMediaPath) ||
+                    !QFileInfo(oldFile).isFile() || QFileInfo(oldFile).isSymLink() ||
+                    QFileInfo::exists(newFile) || QFileInfo(newFile).isSymLink()) {
+                if (error) {
+                    *error = QObject::tr("The source is unavailable or the destination already exists or is unsafe.");
+                }
+                return {};
+            }
+    }
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (oneLibrary) {
+        if (moveRequested) {
+            edited = editOneLibrary(bytes, id, column, previous, value, oldMediaPath, newMediaPath);
+        } else {
+            edited = editOneLibrary(bytes, id, column, previous, value);
+        }
     } else
 #endif
-    if (numeric) {
+    if (moveRequested && !oneLibrary) {
+        auto legacyNewPath = newMediaPath;
+        if (!oldMediaPath.startsWith(QLatin1Char('/')) && legacyNewPath.startsWith(QLatin1Char('/'))) {
+            legacyNewPath.remove(0, 1);
+        }
+        if (oldMediaPath.contains(QLatin1Char('\\'))) {
+            legacyNewPath.replace(QLatin1Char('/'), QLatin1Char('\\'));
+        }
+        const auto field = column == QStringLiteral("artist") ? ReferenceField::Artist : ReferenceField::Album;
+        edited = editReference(editLegacyMediaPath(bytes, id, oldMediaPath, legacyNewPath),
+                id, field, previous, value, enabled);
+    } else if (numeric) {
         if (oldOk && newOk) {
             edited = trackNumber ? editTrackNumber(bytes, id, oldRating, newRating, enabled)
                     : year ? editYear(bytes, id, oldRating, newRating, enabled)
@@ -811,54 +1405,56 @@ static QString saveInlineField(const QSqlDatabase& database,
     }
     if (!QDir().mkpath(directory)) {
         if (error) {
-            *error = QObject::tr("The local backup directory could not be created.");
+            *error = QObject::tr("The local working directory could not be created.");
         }
         return {};
     }
     if (direct) {
-        const auto name = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz")) +
-                QStringLiteral("-") + digest(bytes) + QStringLiteral("-") + digest(edited) +
-                (oneLibrary ? QStringLiteral("-XXXXXX.db") : QStringLiteral("-XXXXXX.pdb"));
-        QTemporaryFile backup(QDir(directory).filePath(name));
-        if (!backup.open() || backup.write(bytes) != bytes.size() || !backup.flush()) {
-            return {};
-        }
-        const auto backupPath = backup.fileName();
-        backup.close();
-        if (!matchesFile(backupPath, bytes)) {
-            return {};
-        }
-        backup.setAutoRemove(false);
-        if (target.readyToWrite && !target.readyToWrite()) {
-            if (error) {
-                *error = QObject::tr("rekordbox opened during the save. No USB changes were made.");
+        bool moved = false;
+        if (!newFile.isEmpty()) {
+            if (!target.matchesDevice() || (target.readyToWrite && !target.readyToWrite()) ||
+                    !matchesFile(path, bytes) || hasPendingChanges(path) ||
+                    !QDir().mkpath(QFileInfo(newFile).absolutePath()) ||
+                    !isDeviceMediaPath(mediaRoot, newMediaPath) ||
+                    !QFile::rename(oldFile, newFile)) {
+                if (error) {
+                    *error = QObject::tr("The audio file could not be moved. No library changes were made.");
+                }
+                return {};
             }
-            return {};
+            moved = true;
         }
-        if (!replaceVerifiedSource(target, bytes, edited)) {
-            if (error) {
-                *error = QObject::tr("USB replacement failed. Verify the device before retrying. Backup at %1").arg(backupPath);
+        const auto updateLocal = [&] {
+            query.prepare(moved
+                            ? QStringLiteral("UPDATE rekordbox_library SET %1 = ?, location = ? WHERE id = ? AND %1 = ? AND pdb_path = ? AND location = ?").arg(column)
+                            : QStringLiteral("UPDATE rekordbox_library SET %1 = ? WHERE id = ? AND %1 = ? AND pdb_path = ?").arg(column));
+            query.addBindValue(numeric ? QVariant(value.toInt()) : QVariant(value));
+            if (moved) {
+                query.addBindValue(newFile);
             }
-            return {};
+            query.addBindValue(localId);
+            query.addBindValue(numeric ? QVariant(previous.toInt()) : QVariant(previous));
+            query.addBindValue(path);
+            if (moved) {
+                query.addBindValue(oldFile);
+            }
+            return query.exec() && query.numRowsAffected() == 1;
+        };
+        const bool saved = persistVerifiedSource(target, bytes, edited, [&] {
+            if (!legacyEdited.isEmpty()) {
+                return persistVerifiedSource(legacyTarget, legacyBytes, legacyEdited, updateLocal, error);
+            }
+            return updateLocal();
+        }, error);
+        if (!saved && moved) {
+            if (!target.matchesDevice() || !matchesFile(path, bytes) ||
+                    QFileInfo::exists(oldFile) || !QFile::rename(newFile, oldFile)) {
+                if (error) {
+                    *error = QObject::tr("The save failed and the audio move could not be rolled back. Check the device before editing again.");
+                }
+            }
         }
-        query.prepare(QStringLiteral("UPDATE rekordbox_library SET %1 = ? WHERE id = ? AND %1 = ? AND pdb_path = ?").arg(column));
-        query.addBindValue(numeric ? QVariant(value.toInt()) : QVariant(value));
-        query.addBindValue(localId);
-        query.addBindValue(numeric ? QVariant(previous.toInt()) : QVariant(previous));
-        query.addBindValue(path);
-        if (target.matchesDevice() && matchesFile(path, edited) &&
-                query.exec() && query.numRowsAffected() == 1) {
-            qInfo() << "Verified Rekordbox USB edit. Backup" << backupPath;
-            return path;
-        }
-        const bool restored = target.matchesDevice() &&
-                (matchesFile(path, bytes) ||
-                        (replaceVerifiedSource(target, edited, bytes) && matchesFile(path, bytes)));
-        if (error) {
-            *error = restored ? QObject::tr("Save failed. The original database was restored.")
-                              : QObject::tr("Could not verify rollback. Stop using this drive and recover from %1").arg(backupPath);
-        }
-        return {};
+        return saved ? path : QString{};
     }
     QTemporaryFile copy(QDir(directory).filePath(oneLibrary ? QStringLiteral("mixxx-onelibrary-XXXXXX.db")
                                                              : QStringLiteral("mixxx-comments-XXXXXX.pdb")));

@@ -1,12 +1,15 @@
 #include "library/rekordbox/onelibrary.h"
 #include "library/rekordbox/onelibrarycodec.h"
 
+#include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QTemporaryFile>
 #include <QUuid>
+#include <algorithm>
 #include <functional>
+#include <limits>
 
 namespace mixxx::rekordbox {
 namespace {
@@ -54,6 +57,107 @@ bool withDatabase(const QByteArray& plain, bool writable,
 
 QString searchText(const QString& text) {
     return text.normalized(QString::NormalizationForm_KC).toUpper();
+}
+
+bool validPlaylistName(const QString& name) {
+    return !name.isEmpty() && name == name.trimmed() && !name.contains(QChar::Null) &&
+            !name.contains(QChar('\n')) && !name.contains(QChar('\r')) &&
+            !name.contains(QChar(0x0085)) && !name.contains(QChar(0x2028)) &&
+            !name.contains(QChar(0x2029)) && !name.contains(QStringLiteral("-->"));
+}
+
+bool uniquePlaylistName(QSqlDatabase& db, quint32 parent, const QString& name, quint32 excludedId) {
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral(
+            "SELECT name FROM playlist WHERE coalesce(playlist_id_parent,0)=? "
+            "AND (?=0 OR playlist_id<>?)"));
+    query.addBindValue(parent);
+    query.addBindValue(excludedId);
+    query.addBindValue(excludedId);
+    if (!query.exec()) {
+        return false;
+    }
+    const auto normalizedName = name.normalized(QString::NormalizationForm_C);
+    while (query.next()) {
+        const auto sibling = query.value(0).toString().trimmed().normalized(QString::NormalizationForm_C);
+        if (QString::compare(sibling, normalizedName, Qt::CaseInsensitive) == 0) {
+            return false;
+        }
+    }
+    return !query.lastError().isValid();
+}
+
+QByteArray mutatePlaylists(const QByteArray& encrypted,
+        const std::function<bool(QSqlDatabase&)>& operation) {
+    QByteArray updated;
+    const bool success = withDatabase(decryptOneLibrary(encrypted), true, [&](QSqlDatabase& db) {
+        if (!db.transaction()) {
+            return false;
+        }
+        if (!operation(db) || !db.commit()) {
+            db.rollback();
+            return false;
+        }
+        return true;
+    }, &updated);
+    if (!success) {
+        return {};
+    }
+    const auto result = encryptOneLibrary(updated, encrypted);
+    return !result.isEmpty() && decryptOneLibrary(result) == updated ? result : QByteArray{};
+}
+
+bool hasSupportedPlaylistContentSchema(QSqlDatabase& db) {
+    QSqlQuery query(db);
+    if (!query.exec(QStringLiteral("PRAGMA table_xinfo(playlist_content)"))) {
+        return false;
+    }
+    QSet<QString> columns;
+    while (query.next()) {
+        if (query.value(6).toInt() != 0) {
+            return false;
+        }
+        columns.insert(query.value(1).toString().toLower());
+    }
+    const QSet<QString> expected{QStringLiteral("playlist_id"), QStringLiteral("content_id"),
+            QStringLiteral("sequenceno")};
+    return !query.lastError().isValid() && columns == expected;
+}
+
+bool matchesPlaylistTracks(QSqlDatabase& db, quint32 id, const QMap<int, quint32>& previous) {
+    if (!hasSupportedPlaylistContentSchema(db)) {
+        return false;
+    }
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral("SELECT 1 FROM playlist WHERE playlist_id=? AND attribute=0"));
+    query.addBindValue(id);
+    if (!query.exec() || !query.next()) {
+        return false;
+    }
+    query.finish();
+    query.prepare(QStringLiteral(
+            "SELECT sequenceNo,content_id,typeof(sequenceNo),typeof(content_id) "
+            "FROM playlist_content WHERE playlist_id=?"));
+    query.addBindValue(id);
+    if (!query.exec()) {
+        return false;
+    }
+    QMap<int, quint32> current;
+    while (query.next()) {
+        bool sequenceOk = false;
+        bool contentOk = false;
+        const auto sequence = query.value(0).toLongLong(&sequenceOk);
+        const auto content = query.value(1).toLongLong(&contentOk);
+        if (query.value(2).toString() != QStringLiteral("integer") ||
+                query.value(3).toString() != QStringLiteral("integer") ||
+                !sequenceOk || sequence < 0 || sequence > std::numeric_limits<int>::max() ||
+                !contentOk || content <= 0 || content > std::numeric_limits<quint32>::max() ||
+                current.contains(static_cast<int>(sequence))) {
+            return false;
+        }
+        current.insert(static_cast<int>(sequence), static_cast<quint32>(content));
+    }
+    return !query.lastError().isValid() && current == previous;
 }
 }
 
@@ -114,7 +218,8 @@ OneLibraryContents readOneLibrary(const QByteArray& encrypted) {
 }
 
 QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
-        const QString& field, const QVariant& previous, const QVariant& value) {
+        const QString& field, const QVariant& previous, const QVariant& value,
+        const QString& previousPath, const QString& newPath) {
     const bool artist = field == QStringLiteral("artist");
     const bool album = field == QStringLiteral("album");
     const bool genre = field == QStringLiteral("genre");
@@ -123,7 +228,10 @@ QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
     const bool rating = field == QStringLiteral("rating");
     const bool year = field == QStringLiteral("year");
     const bool number = field == QStringLiteral("tracknumber");
-    if ((!artist && !album && !genre && !title && !comment && !rating && !year && !number) ||
+    if ((previousPath.isEmpty() != newPath.isEmpty()) ||
+            (!newPath.isEmpty() && ((!artist && !album) || previousPath == newPath ||
+                    previousPath.contains(QChar::Null) || newPath.contains(QChar::Null))) ||
+            (!artist && !album && !genre && !title && !comment && !rating && !year && !number) ||
             previous == value || ((artist || album || genre || title) && value.toString().trimmed().isEmpty()) ||
             value.toString().contains(QChar::Null)) {
         return {};
@@ -149,6 +257,8 @@ QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
         const auto fail = [&] { db.rollback(); return false; };
         const QString select = artist || album || genre
                 ? QStringLiteral("SELECT coalesce(r.name,'') FROM content c LEFT JOIN %1 r ON r.%1_id=c.%2 WHERE c.content_id=?").arg(table, reference)
+                : rating || year || number
+                ? QStringLiteral("SELECT coalesce(%1,0) FROM content WHERE content_id=?").arg(column)
                 : QStringLiteral("SELECT coalesce(%1,'') FROM content WHERE content_id=?").arg(column);
         query.prepare(select);
         query.addBindValue(id);
@@ -205,6 +315,17 @@ QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
             return fail();
         }
         query.finish();
+        if (!newPath.isEmpty()) {
+            query.prepare(QStringLiteral("UPDATE content SET path=? WHERE content_id=? AND path=?"));
+            query.addBindValue(newPath);
+            query.addBindValue(id);
+            query.addBindValue(previousPath);
+            if (!query.exec() || query.numRowsAffected() != 1) {
+                query.finish();
+                return fail();
+            }
+            query.finish();
+        }
         return db.commit();
     }, &updated);
     if (!success) {
@@ -212,5 +333,372 @@ QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
     }
     const auto result = encryptOneLibrary(updated, encrypted);
     return !result.isEmpty() && decryptOneLibrary(result) == updated ? result : QByteArray{};
+}
+
+QByteArray renameOneLibraryPlaylist(const QByteArray& encrypted, quint32 id,
+        const QString& previous, const QString& name) {
+    if (!validPlaylistName(name) || name == previous) {
+        return {};
+    }
+    return mutatePlaylists(encrypted, [&](QSqlDatabase& db) {
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral(
+                "SELECT name,coalesce(playlist_id_parent,0) FROM playlist WHERE playlist_id=? AND attribute=0"));
+        query.addBindValue(id);
+        if (!query.exec() || !query.next() || query.value(0).toString() != previous) {
+            return false;
+        }
+        const auto parent = query.value(1).toUInt();
+        query.finish();
+        if (!uniquePlaylistName(db, parent, name, id)) {
+            return false;
+        }
+        query.prepare(QStringLiteral("UPDATE playlist SET name=? WHERE playlist_id=?"));
+        query.addBindValue(name);
+        query.addBindValue(id);
+        const bool ok = query.exec() && query.numRowsAffected() == 1;
+        query.finish();
+        return ok;
+    });
+}
+
+QByteArray createOneLibraryPlaylist(const QByteArray& encrypted, quint32 parent,
+        const QString& name) {
+    if (!validPlaylistName(name)) {
+        return {};
+    }
+    return mutatePlaylists(encrypted, [&](QSqlDatabase& db) {
+        QSqlQuery query(db);
+        if (parent != 0) {
+            query.prepare(QStringLiteral("SELECT 1 FROM playlist WHERE playlist_id=? AND attribute=1"));
+            query.addBindValue(parent);
+            if (!query.exec() || !query.next()) {
+                return false;
+            }
+            query.finish();
+        }
+        if (!uniquePlaylistName(db, parent, name, 0)) {
+            return false;
+        }
+        if (!query.exec(QStringLiteral("SELECT coalesce(max(playlist_id),0) FROM playlist")) || !query.next()) {
+            return false;
+        }
+        bool idOk = false;
+        const auto maxId = query.value(0).toLongLong(&idOk);
+        query.finish();
+        if (!idOk || maxId < 0 || maxId >= std::numeric_limits<quint32>::max()) {
+            return false;
+        }
+        query.prepare(QStringLiteral(
+                "SELECT coalesce(max(sequenceNo),-1) FROM playlist WHERE coalesce(playlist_id_parent,0)=?"));
+        query.addBindValue(parent);
+        if (!query.exec() || !query.next()) {
+            return false;
+        }
+        bool sequenceOk = false;
+        const auto maxSequence = query.value(0).toLongLong(&sequenceOk);
+        query.finish();
+        if (!sequenceOk || maxSequence < -1 || maxSequence >= std::numeric_limits<int>::max()) {
+            return false;
+        }
+        query.prepare(QStringLiteral(
+                "INSERT INTO playlist(playlist_id,playlist_id_parent,sequenceNo,name,attribute) VALUES(?,?,?,?,0)"));
+        query.addBindValue(maxId + 1);
+        query.addBindValue(parent);
+        query.addBindValue(maxSequence + 1);
+        query.addBindValue(name);
+        const bool ok = query.exec() && query.numRowsAffected() == 1;
+        query.finish();
+        return ok;
+    });
+}
+
+QByteArray setOneLibraryPlaylistTracks(const QByteArray& encrypted, quint32 id,
+        const QMap<int, quint32>& previous, const QVector<quint32>& orderedIds) {
+    if (orderedIds.size() > std::numeric_limits<int>::max()) {
+        return {};
+    }
+    return mutatePlaylists(encrypted, [&](QSqlDatabase& db) {
+        if (!matchesPlaylistTracks(db, id, previous) || previous.values() == orderedIds) {
+            return false;
+        }
+        QSqlQuery query(db);
+        QSet<quint32> trackIds;
+        for (const auto trackId : orderedIds) {
+            trackIds.insert(trackId);
+        }
+        query.prepare(QStringLiteral("SELECT 1 FROM content WHERE content_id=?"));
+        for (const auto trackId : trackIds) {
+            if (trackId == 0) {
+                return false;
+            }
+            query.bindValue(0, trackId);
+            if (!query.exec() || !query.next()) {
+                return false;
+            }
+            query.finish();
+        }
+        query.prepare(QStringLiteral("DELETE FROM playlist_content WHERE playlist_id=?"));
+        query.addBindValue(id);
+        if (!query.exec() || query.numRowsAffected() != previous.size()) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral(
+                "INSERT INTO playlist_content(playlist_id,content_id,sequenceNo) VALUES(?,?,?)"));
+        for (qsizetype i = 0; i < orderedIds.size(); ++i) {
+            query.bindValue(0, id);
+            query.bindValue(1, orderedIds[i]);
+            query.bindValue(2, static_cast<int>(i + 1));
+            if (!query.exec() || query.numRowsAffected() != 1) {
+                return false;
+            }
+            query.finish();
+        }
+        return true;
+    });
+}
+
+QByteArray moveOneLibraryPlaylist(const QByteArray& encrypted, const OneLibraryPlaylist& previous,
+        quint32 parent, int row) {
+    if (!previous.id || previous.folder || previous.sequence < 0 || row < -1) {
+        return {};
+    }
+    return mutatePlaylists(encrypted, [&](QSqlDatabase& db) {
+        if (!matchesPlaylistTracks(db, previous.id, previous.tracks)) {
+            return false;
+        }
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral(
+                "SELECT coalesce(playlist_id_parent,0),sequenceNo,name,typeof(sequenceNo), "
+                "typeof(coalesce(playlist_id_parent,0)) FROM playlist WHERE playlist_id=? AND attribute=0"));
+        query.addBindValue(previous.id);
+        if (!query.exec() || !query.next() ||
+                query.value(0).toULongLong() != previous.parent ||
+                query.value(1).toLongLong() != previous.sequence ||
+                query.value(2).toString() != previous.name ||
+                query.value(3).toString() != QStringLiteral("integer") ||
+                query.value(4).toString() != QStringLiteral("integer")) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral("SELECT 1 FROM playlist WHERE playlist_id_parent=? LIMIT 1"));
+        query.addBindValue(previous.id);
+        if (!query.exec() || query.next() || query.lastError().isValid()) {
+            return false;
+        }
+        query.finish();
+        for (const auto folder : {previous.parent, parent}) {
+            if (!folder) {
+                continue;
+            }
+            query.prepare(QStringLiteral("SELECT 1 FROM playlist WHERE playlist_id=? AND attribute=1"));
+            query.addBindValue(folder);
+            if (!query.exec() || !query.next()) {
+                return false;
+            }
+            query.finish();
+        }
+        if (!uniquePlaylistName(db, parent, previous.name, previous.id)) {
+            return false;
+        }
+        const auto siblings = [&](quint32 folder, QMap<int, quint32>* result) {
+            query.prepare(QStringLiteral(
+                    "SELECT playlist_id,sequenceNo,typeof(sequenceNo),attribute FROM playlist "
+                    "WHERE coalesce(playlist_id_parent,0)=? ORDER BY sequenceNo"));
+            query.addBindValue(folder);
+            if (!query.exec()) {
+                return false;
+            }
+            QSet<quint32> ids;
+            while (query.next()) {
+                bool idOk = false;
+                bool sequenceOk = false;
+                const auto id = query.value(0).toLongLong(&idOk);
+                const auto sequence = query.value(1).toLongLong(&sequenceOk);
+                const auto attribute = query.value(3).toString();
+                if (!idOk || id <= 0 || id > std::numeric_limits<quint32>::max() ||
+                        !sequenceOk || sequence < 0 || sequence > std::numeric_limits<int>::max() ||
+                        query.value(2).toString() != QStringLiteral("integer") ||
+                        (attribute != QStringLiteral("0") && attribute != QStringLiteral("1")) ||
+                        result->contains(int(sequence)) || ids.contains(quint32(id))) {
+                    return false;
+                }
+                result->insert(int(sequence), quint32(id));
+                ids.insert(quint32(id));
+            }
+            const bool ok = !query.lastError().isValid();
+            query.finish();
+            return ok;
+        };
+        QMap<int, quint32> source;
+        QMap<int, quint32> destination;
+        if (!siblings(previous.parent, &source) || source.value(previous.sequence) != previous.id) {
+            return false;
+        }
+        if (parent == previous.parent) {
+            destination = source;
+        } else if (!siblings(parent, &destination)) {
+            return false;
+        }
+        if (row == -1) {
+            row = destination.size();
+        }
+        if (row > destination.size()) {
+            return false;
+        }
+        const int oldRow = source.keys().indexOf(previous.sequence);
+        if (parent == previous.parent && (row == oldRow || row == oldRow + 1)) {
+            return false;
+        }
+        auto sourceIds = source.values();
+        auto destinationIds = destination.values();
+        sourceIds.removeAt(oldRow);
+        if (parent == previous.parent) {
+            destinationIds = sourceIds;
+            if (row > oldRow) {
+                --row;
+            }
+        }
+        destinationIds.insert(row, previous.id);
+        auto sourceSlots = source.keys();
+        auto destinationSlots = destination.keys();
+        if (parent != previous.parent) {
+            sourceSlots.removeLast();
+            if (!destinationSlots.isEmpty() && destinationSlots.last() == std::numeric_limits<int>::max()) {
+                return false;
+            }
+            destinationSlots.push_back(destinationSlots.isEmpty() ? 0 : destinationSlots.last() + 1);
+        }
+        const qint64 count = parent == previous.parent ? source.size() : source.size() + destination.size();
+        const qint64 temporaryStart = std::max<qint64>(
+                source.lastKey(), destinationSlots.isEmpty() ? 0 : destinationSlots.last()) + 1;
+        if (temporaryStart + count > std::numeric_limits<int>::max()) {
+            return false;
+        }
+        int temporary = int(temporaryStart);
+        const auto stage = [&](const QMap<int, quint32>& group, quint32 folder) {
+            for (auto it = group.cbegin(); it != group.cend(); ++it) {
+                query.prepare(QStringLiteral(
+                        "UPDATE playlist SET sequenceNo=? WHERE playlist_id=? "
+                        "AND coalesce(playlist_id_parent,0)=? AND sequenceNo=?"));
+                query.addBindValue(temporary++);
+                query.addBindValue(it.value());
+                query.addBindValue(folder);
+                query.addBindValue(it.key());
+                if (!query.exec() || query.numRowsAffected() != 1) {
+                    return false;
+                }
+                query.finish();
+            }
+            return true;
+        };
+        if (!stage(source, previous.parent) ||
+                (parent != previous.parent && !stage(destination, parent))) {
+            return false;
+        }
+        const auto assign = [&](const auto& ids, const auto& positions) {
+            for (qsizetype i = 0; i < ids.size(); ++i) {
+                if (parent != previous.parent && ids[i] == previous.id) {
+                    query.prepare(QStringLiteral(
+                            "UPDATE playlist SET playlist_id_parent=?,sequenceNo=? WHERE playlist_id=?"));
+                    query.addBindValue(parent);
+                    query.addBindValue(positions[i]);
+                    query.addBindValue(ids[i]);
+                } else {
+                    query.prepare(QStringLiteral("UPDATE playlist SET sequenceNo=? WHERE playlist_id=?"));
+                    query.addBindValue(positions[i]);
+                    query.addBindValue(ids[i]);
+                }
+                if (!query.exec() || query.numRowsAffected() != 1) {
+                    return false;
+                }
+                query.finish();
+            }
+            return true;
+        };
+        return (parent == previous.parent || assign(sourceIds, sourceSlots)) &&
+                assign(destinationIds, destinationSlots);
+    });
+}
+
+QByteArray removeOneLibraryPlaylist(const QByteArray& encrypted, const OneLibraryPlaylist& previous) {
+    if (previous.id == 0 || previous.folder || previous.sequence < 0) {
+        return {};
+    }
+    return mutatePlaylists(encrypted, [&](QSqlDatabase& db) {
+        if (!matchesPlaylistTracks(db, previous.id, previous.tracks)) {
+            return false;
+        }
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral(
+                "SELECT coalesce(playlist_id_parent,0),sequenceNo,name FROM playlist WHERE playlist_id=?"));
+        query.addBindValue(previous.id);
+        if (!query.exec() || !query.next()) {
+            return false;
+        }
+        bool parentOk = false;
+        const auto parent = query.value(0).toLongLong(&parentOk);
+        if (!parentOk || parent != previous.parent || query.value(1).toLongLong() != previous.sequence ||
+                query.value(2).toString() != previous.name) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral("SELECT 1 FROM playlist WHERE playlist_id_parent=? LIMIT 1"));
+        query.addBindValue(previous.id);
+        if (!query.exec() || query.next() || query.lastError().isValid()) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral(
+                "SELECT playlist_id,sequenceNo,typeof(sequenceNo) FROM playlist "
+                "WHERE coalesce(playlist_id_parent,0)=? ORDER BY sequenceNo"));
+        query.addBindValue(previous.parent);
+        if (!query.exec()) {
+            return false;
+        }
+        QMap<int, quint32> siblings;
+        while (query.next()) {
+            bool idOk = false;
+            bool sequenceOk = false;
+            const auto siblingId = query.value(0).toLongLong(&idOk);
+            const auto sequence = query.value(1).toLongLong(&sequenceOk);
+            if (!idOk || siblingId <= 0 || siblingId > std::numeric_limits<quint32>::max() ||
+                    !sequenceOk || query.value(2).toString() != QStringLiteral("integer") ||
+                    sequence < 0 || sequence > std::numeric_limits<int>::max() ||
+                    siblings.contains(static_cast<int>(sequence))) {
+                return false;
+            }
+            siblings.insert(static_cast<int>(sequence), static_cast<quint32>(siblingId));
+        }
+        if (query.lastError().isValid() || siblings.value(previous.sequence, 0) != previous.id) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral("DELETE FROM playlist_content WHERE playlist_id=?"));
+        query.addBindValue(previous.id);
+        if (!query.exec() || query.numRowsAffected() != previous.tracks.size()) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral("DELETE FROM playlist WHERE playlist_id=? AND attribute=0"));
+        query.addBindValue(previous.id);
+        if (!query.exec() || query.numRowsAffected() != 1) {
+            return false;
+        }
+        query.finish();
+        query.prepare(QStringLiteral("UPDATE playlist SET sequenceNo=? WHERE playlist_id=? AND sequenceNo=?"));
+        const auto& orderedSiblings = siblings;
+        for (auto it = orderedSiblings.upperBound(previous.sequence); it != orderedSiblings.cend(); ++it) {
+            query.bindValue(0, it.key() - 1);
+            query.bindValue(1, it.value());
+            query.bindValue(2, it.key());
+            if (!query.exec() || query.numRowsAffected() != 1) {
+                return false;
+            }
+            query.finish();
+        }
+        return true;
+    });
 }
 }

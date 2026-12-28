@@ -70,6 +70,7 @@ void BaseExternalLibraryFeature::onRightClickChild(
     // Make sure that this is reset when the related TreeItem is deleted.
     m_lastRightClickedIndex = index;
     QMenu menu(m_pSidebarWidget);
+    addChildContextActions(&menu, index);
     menu.addAction(m_pAddToAutoDJAction);
     menu.addAction(m_pAddToAutoDJTopAction);
     menu.addAction(m_pAddToAutoDJReplaceAction);
@@ -77,6 +78,9 @@ void BaseExternalLibraryFeature::onRightClickChild(
     menu.addAction(m_pImportAsMixxxPlaylistAction);
     menu.addAction(m_pImportAsMixxxCrateAction);
     menu.exec(globalPos);
+}
+
+void BaseExternalLibraryFeature::addChildContextActions(QMenu*, const QModelIndex&) {
 }
 
 void BaseExternalLibraryFeature::slotAddToAutoDJ() {

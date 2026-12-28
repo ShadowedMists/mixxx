@@ -9,6 +9,7 @@
 #include "library/libraryfeature.h"
 #include "util/parented_ptr.h"
 
+class QMenu;
 class BaseSqlTableModel;
 class TrackCollection;
 
@@ -27,6 +28,7 @@ class BaseExternalLibraryFeature : public LibraryFeature {
     void onRightClickChild(const QPoint& globalPos, const QModelIndex& index) override;
 
   protected:
+    virtual void addChildContextActions(QMenu* menu, const QModelIndex& index);
     // Must be re-implemented by external Libraries copied to Mixxx DB
     virtual std::unique_ptr<BaseSqlTableModel> createPlaylistModelForPlaylist(
             const QVariant& data);

@@ -26,6 +26,7 @@
 
 #include <QFuture>
 #include <QFutureWatcher>
+#include <QThreadPool>
 #include <QStringListModel>
 #include <QtConcurrentRun>
 #include <fstream>
@@ -35,6 +36,13 @@
 #include "library/baseexternaltrackmodel.h"
 #include "library/treeitemmodel.h"
 #include "util/parented_ptr.h"
+
+namespace mixxx::rekordbox {
+struct WriteTarget;
+struct OneLibraryPlaylist;
+bool createDeviceTables(QSqlDatabase& database);
+QString importDevice(QSqlDatabase& database, TreeItem* deviceItem);
+}
 
 class TrackCollectionManager;
 class BaseExternalPlaylistModel;
@@ -46,6 +54,8 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
             TrackCollectionManager* pTrackCollectionManager,
             QSharedPointer<BaseTrackCache> trackSource,
             UserSettingsPointer settings);
+    Capabilities getCapabilities() const override;
+    void reorderTracks(const QList<int>& rows, int before);
     Qt::ItemFlags flags(const QModelIndex& index) const override;
     bool setData(const QModelIndex& index,
             const QVariant& value,
@@ -53,6 +63,7 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
     TrackPointer getTrack(const QModelIndex& index) const override;
     bool isColumnHiddenByDefault(int column) override;
     bool isColumnInternal(int column) override;
+    void addMembershipActions(QMenu* menu, const QModelIndexList& indices);
 
   protected:
     void initSortColumnMapping() override;
@@ -68,6 +79,10 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
     RekordboxFeature(Library* pLibrary, UserSettingsPointer pConfig);
     ~RekordboxFeature() override;
 
+    bool dragMoveAcceptChild(const QModelIndex& index, const QList<QUrl>& urls) override;
+    bool dropAcceptChild(const QModelIndex& index, const QList<QUrl>& urls, QObject* source) override;
+    Qt::ItemFlags playlistFlags(const QModelIndex& index) const;
+    bool movePlaylist(const QModelIndex& source, const QModelIndex& parent, int row, bool apply);
     QVariant title() override;
     static bool isSupported();
     void bindLibraryWidget(WLibrary* libraryWidget,
@@ -82,10 +97,35 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
     void onRekordboxDevicesFound();
     void onTracksFound();
 
+  protected:
+    void addChildContextActions(QMenu* menu, const QModelIndex& index) override;
+
   private slots:
     void htmlLinkClicked(const QUrl& link);
 
   private:
+    friend class RekordboxPlaylistModel;
+    enum class MetadataField { Comment, Rating, Artist, Album, Genre, Title, Year, TrackNumber };
+    void queueMetadataEdit(MetadataField field, int localId, const QString& previous,
+            const QString& value, const QString& directory,
+            const mixxx::rekordbox::WriteTarget& target);
+    void reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget& target);
+    enum class PlaylistAction { Create, Rename, Delete, AddTracks, RemoveTracks, DropTracks, Reorder, Move };
+    struct SelectedTrack {
+        quint32 id;
+        int position;
+        QString location;
+    };
+    void addMembershipActions(QMenu* menu, const QModelIndexList& indices);
+    bool editingEnabled() const;
+    QVector<SelectedTrack> selectedTracks(const QModelIndexList& indices) const;
+    void editDevicePlaylist(PlaylistAction action,
+            const mixxx::rekordbox::WriteTarget& target,
+            const mixxx::rekordbox::OneLibraryPlaylist& expected,
+            const QVector<SelectedTrack>& tracks = {}, int before = -1,
+            quint32 destinationFolder = 0);
+    void refreshDevice(const QString& path, quint32 playlistId = 0,
+            quint32 parentId = 0, const QString& createdName = {});
     QString formatRootViewHtml() const;
     std::unique_ptr<BaseSqlTableModel> createPlaylistModelForPlaylist(
             const QVariant& data) override;
@@ -97,7 +137,14 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
     QFuture<QList<TreeItem*>> m_devicesFuture;
     QFutureWatcher<QString> m_tracksFutureWatcher;
     QFuture<QString> m_tracksFuture;
+    QThreadPool m_writePool;
+    int m_pendingWrites = 0;
+    bool m_playlistWritePending = false;
     QString m_title;
+    QString m_activeDevicePath;
+    quint32 m_activePlaylistId = 0;
+    quint32 m_activePlaylistParent = 0;
+    QString m_activePlaylistName;
 
     QSharedPointer<BaseTrackCache> m_trackSource;
 };

@@ -43,6 +43,16 @@ struct OneLibraryContents {
 
 OneLibraryContents readOneLibrary(const QByteArray& encrypted);
 QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
-        const QString& field, const QVariant& previous, const QVariant& value);
+        const QString& field, const QVariant& previous, const QVariant& value,
+        const QString& previousPath = {}, const QString& newPath = {});
+QByteArray renameOneLibraryPlaylist(const QByteArray& encrypted, quint32 id,
+        const QString& previous, const QString& name);
+QByteArray createOneLibraryPlaylist(const QByteArray& encrypted, quint32 parent,
+        const QString& name);
+QByteArray setOneLibraryPlaylistTracks(const QByteArray& encrypted, quint32 id,
+        const QMap<int, quint32>& previous, const QVector<quint32>& orderedIds);
+QByteArray moveOneLibraryPlaylist(const QByteArray& encrypted, const OneLibraryPlaylist& previous,
+        quint32 parent, int row);
+QByteArray removeOneLibraryPlaylist(const QByteArray& encrypted, const OneLibraryPlaylist& previous);
 
 }

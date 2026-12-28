@@ -4,8 +4,15 @@
 #include <rekordbox_anlz.h>
 #include <rekordbox_pdb.h>
 
+#include <QAbstractItemView>
+#include <QApplication>
 #include <QDir>
+#include <QFileDialog>
 #include <QMap>
+#include <QMenu>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QPersistentModelIndex>
 #include <QMessageBox>
 #include <QSettings>
 #include <QTimer>
@@ -466,20 +473,10 @@ void buildPlaylistTree(
         QMap<uint32_t, QMap<uint32_t, uint32_t>>& playlistTreeMap,
         QMap<uint32_t, QMap<uint32_t, uint32_t>>& playlistTrackMap,
         const QString& playlistPath,
-        const QString& device);
+        const QString& device,
+        bool oneLibrary = false);
 
 QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* deviceItem) {
-    QString device = deviceItem->getLabel();
-    QString devicePath = deviceItem->getData().toList().at(0).toString();
-
-    qDebug() << "parseDeviceDB device: " << device << " devicePath: " << devicePath;
-
-    const QString dbPath = findRekordboxDatabasePath(devicePath);
-
-    if (dbPath.isEmpty()) {
-        return devicePath;
-    }
-
     // The pooler limits the lifetime all thread-local connections,
     // that should be closed immediately before exiting this function.
     const mixxx::DbConnectionPooler dbConnectionPooler(dbConnectionPool);
@@ -495,6 +492,27 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
     //Give thread a low priority
     QThread* thisThread = QThread::currentThread();
     thisThread->setPriority(QThread::LowPriority);
+    return mixxx::rekordbox::importDevice(database, deviceItem);
+}
+}
+
+bool mixxx::rekordbox::createDeviceTables(QSqlDatabase& database) {
+    return createLibraryTable(database, kRekordboxLibraryTable) &&
+            createPlaylistsTable(database, kRekordboxPlaylistsTable) &&
+            createPlaylistTracksTable(database, kRekordboxPlaylistTracksTable);
+}
+
+QString mixxx::rekordbox::importDevice(QSqlDatabase& database, TreeItem* deviceItem) {
+    QString device = deviceItem->getLabel();
+    QString devicePath = deviceItem->getData().toList().at(0).toString();
+
+    qDebug() << "parseDeviceDB device: " << device << " devicePath: " << devicePath;
+
+    const QString dbPath = findRekordboxDatabasePath(devicePath);
+
+    if (dbPath.isEmpty()) {
+        return devicePath;
+    }
 
     ScopedTransaction transaction(database);
 
@@ -531,21 +549,24 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
 #ifdef MIXXX_REKORDBOX_ONELIBRARY
     if (dbPath.endsWith(QStringLiteral("exportLibrary.db"), Qt::CaseInsensitive)) {
         QFile file(dbPath);
-        if (!file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024 * 1024) {
+        if (mixxx::rekordbox::hasOneLibrarySidecars(dbPath) ||
+                !file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024 * 1024) {
             return QString();
         }
-        const auto contents = mixxx::rekordbox::readOneLibrary(file.readAll());
+        const auto data = file.readAll();
+        if (file.error() != QFileDevice::NoError || data.size() != file.size() ||
+                mixxx::rekordbox::hasOneLibrarySidecars(dbPath)) {
+            return QString();
+        }
+        const auto contents = mixxx::rekordbox::readOneLibrary(data);
         if (!contents.valid) {
             qWarning() << "Could not authenticate or read Rekordbox OneLibrary";
             return QString();
         }
-        auto root = QDir::cleanPath(devicePath);
-        if (!root.endsWith(QLatin1Char('/'))) {
-            root += QLatin1Char('/');
-        }
+        const QDir root(devicePath);
         for (const auto& track : contents.tracks) {
-            const auto location = QDir::cleanPath(devicePath + track.path);
-            if (!location.startsWith(root, Qt::CaseInsensitive)) {
+            const auto location = mixxx::rekordbox::resolveOneLibraryPath(root, track.path);
+            if (location.isEmpty()) {
                 continue;
             }
             query.bindValue(":rb_id", track.id);
@@ -564,9 +585,8 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
             query.bindValue(":rating", track.rating);
             query.bindValue(":key", track.key);
             query.bindValue(":key_id", static_cast<int>(KeyUtils::guessKeyFromText(track.key)));
-            query.bindValue(":analyze_path", track.analysisPath.isEmpty()
-                            ? QString()
-                            : QDir::cleanPath(devicePath + track.analysisPath));
+            query.bindValue(":analyze_path",
+                    mixxx::rekordbox::resolveOneLibraryPath(root, track.analysisPath));
             query.bindValue(":device", device);
             query.bindValue(":color", mixxx::RgbColor::toQVariant(colorFromID(0)));
             if (!query.exec()) {
@@ -593,7 +613,7 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
                 tracks[playlist.id].insert(tracks[playlist.id].size() + 1, it.value());
             }
         }
-        buildPlaylistTree(database, deviceItem, 0, names, folders, tree, tracks, devicePath, device);
+        buildPlaylistTree(database, deviceItem, 0, names, folders, tree, tracks, devicePath, device, true);
         transaction.commit();
         return devicePath;
     }
@@ -756,6 +776,7 @@ QString parseDeviceDB(mixxx::DbConnectionPoolPtr dbConnectionPool, TreeItem* dev
     return devicePath;
 }
 
+namespace {
 void buildPlaylistTree(
         QSqlDatabase& database,
         TreeItem* parent,
@@ -765,7 +786,8 @@ void buildPlaylistTree(
         QMap<uint32_t, QMap<uint32_t, uint32_t>>& playlistTreeMap,
         QMap<uint32_t, QMap<uint32_t, uint32_t>>& playlistTrackMap,
         const QString& playlistPath,
-        const QString& device) {
+        const QString& device,
+        bool oneLibrary) {
     for (uint32_t childIndex = 0;
             childIndex < (uint32_t)playlistTreeMap[parentID].size();
             childIndex++) {
@@ -779,6 +801,11 @@ void buildPlaylistTree(
 
         TreeItem* child = parent->appendChild(playlistItemName,
                 QVariant(QList<QString>{currentPath, IS_NOT_RECORDBOX_DEVICE}));
+
+        if (oneLibrary) {
+            child->setData(QVariant(QVariantList{currentPath, IS_NOT_RECORDBOX_DEVICE,
+                    childID, playlistIsFolderMap[childID]}));
+        }
 
         // Create a playlist for this child
         QSqlQuery queryInsertIntoPlaylist(database);
@@ -823,7 +850,6 @@ void buildPlaylistTree(
                     trackIndex++) {
                 uint32_t rbTrackID = playlistTrackMap[childID][trackIndex];
 
-                int trackID = -1;
                 QSqlQuery finderQuery(database);
                 finderQuery.prepare("select id from " + kRekordboxLibraryTable +
                         " where rb_id=:rb_id and device=:device");
@@ -837,9 +863,10 @@ void buildPlaylistTree(
                     return;
                 }
 
-                if (finderQuery.next()) {
-                    trackID = finderQuery.value(finderQuery.record().indexOf("id")).toInt();
+                if (!finderQuery.next()) {
+                    continue;
                 }
+                const int trackID = finderQuery.value(0).toInt();
 
                 queryInsertIntoPlaylistTracks.bindValue(":playlist_id", playlistID);
                 queryInsertIntoPlaylistTracks.bindValue(":track_id", trackID);
@@ -866,76 +893,40 @@ void buildPlaylistTree(
                     playlistTreeMap,
                     playlistTrackMap,
                     currentPath,
-                    device);
+                    device,
+                    oneLibrary);
         }
     }
 }
 
 void clearDeviceTables(QSqlDatabase& database, TreeItem* child) {
+    const auto path = child->getData().toList().value(0).toString();
+    if (path.isEmpty()) {
+        return;
+    }
     ScopedTransaction transaction(database);
-
-    int trackID = -1;
-    int playlistID = kInvalidPlaylistId;
-    QSqlQuery tracksQuery(database);
-    tracksQuery.prepare("select id from " + kRekordboxLibraryTable + " where device=:device");
-    tracksQuery.bindValue(":device", child->getLabel());
-
-    QSqlQuery deletePlaylistsQuery(database);
-    deletePlaylistsQuery.prepare("delete from " + kRekordboxPlaylistsTable + " where id=:id");
-
-    QSqlQuery deletePlaylistTracksQuery(database);
-    deletePlaylistTracksQuery.prepare("delete from " +
-            kRekordboxPlaylistTracksTable + " where playlist_id=:playlist_id");
-
-    if (!tracksQuery.exec()) {
-        LOG_FAILED_QUERY(tracksQuery)
-                << "device:" << child->getLabel();
-    }
-
-    while (tracksQuery.next()) {
-        trackID = tracksQuery.value(tracksQuery.record().indexOf("id")).toInt();
-
-        QSqlQuery playlistTracksQuery(database);
-        playlistTracksQuery.prepare("select playlist_id from " +
-                kRekordboxPlaylistTracksTable + " where track_id=:track_id");
-        playlistTracksQuery.bindValue(":track_id", trackID);
-
-        if (!playlistTracksQuery.exec()) {
-            LOG_FAILED_QUERY(playlistTracksQuery)
-                    << "trackID:" << trackID;
-        }
-
-        while (playlistTracksQuery.next()) {
-            playlistID = playlistTracksQuery
-                                 .value(playlistTracksQuery.record().indexOf(
-                                         "playlist_id"))
-                                 .toInt();
-
-            deletePlaylistsQuery.bindValue(":id", playlistID);
-
-            if (!deletePlaylistsQuery.exec()) {
-                LOG_FAILED_QUERY(deletePlaylistsQuery)
-                        << "playlistID:" << playlistID;
-            }
-
-            deletePlaylistTracksQuery.bindValue(":playlist_id", playlistID);
-
-            if (!deletePlaylistTracksQuery.exec()) {
-                LOG_FAILED_QUERY(deletePlaylistTracksQuery)
-                        << "playlistID:" << playlistID;
-            }
+    const QString prefix = path + kPLaylistPathDelimiter;
+    const auto predicate = QStringLiteral("name=? OR substr(name,1,length(?))=?");
+    QSqlQuery query(database);
+    for (const auto& sql : {
+                 QStringLiteral("DELETE FROM rekordbox_playlist_tracks WHERE playlist_id IN "
+                                "(SELECT id FROM rekordbox_playlists WHERE %1)").arg(predicate),
+                 QStringLiteral("DELETE FROM rekordbox_playlists WHERE %1").arg(predicate)}) {
+        query.prepare(sql);
+        query.addBindValue(path);
+        query.addBindValue(prefix);
+        query.addBindValue(prefix);
+        if (!query.exec()) {
+            LOG_FAILED_QUERY(query);
+            return;
         }
     }
-
-    QSqlQuery deleteTracksQuery(database);
-    deleteTracksQuery.prepare("delete from " + kRekordboxLibraryTable + " where device=:device");
-    deleteTracksQuery.bindValue(":device", child->getLabel());
-
-    if (!deleteTracksQuery.exec()) {
-        LOG_FAILED_QUERY(deleteTracksQuery)
-                << "device:" << child->getLabel();
+    query.prepare(QStringLiteral("DELETE FROM rekordbox_library WHERE device=?"));
+    query.addBindValue(child->getLabel());
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        return;
     }
-
     transaction.commit();
 }
 
@@ -1244,6 +1235,12 @@ RekordboxPlaylistModel::RekordboxPlaylistModel(QObject* parent,
           m_commentCache(std::move(trackSource)) {
 }
 
+void RekordboxPlaylistModel::addMembershipActions(QMenu* menu, const QModelIndexList& indices) {
+    if (auto* feature = qobject_cast<RekordboxFeature*>(parent())) {
+        feature->addMembershipActions(menu, indices);
+    }
+}
+
 Qt::ItemFlags RekordboxPlaylistModel::flags(const QModelIndex& index) const {
     auto result = BaseExternalPlaylistModel::flags(index);
     if (index.isValid() && index.model() == this &&
@@ -1285,50 +1282,160 @@ bool RekordboxPlaylistModel::setData(
         return true;
     }
     const auto localId = BaseSqlTableModel::getTrackId(index);
-    const auto target = mixxx::rekordbox::configuredWriteTarget(
+    auto target = mixxx::rekordbox::configuredWriteTarget(
             m_commentSettings->getValue(ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false));
+    target.moveMedia = m_commentSettings->getValue(ConfigKey("[Library]", "MoveRekordboxMedia"), false);
     const auto directory = QDir(m_commentSettings->getSettingsPath()).absoluteFilePath(
             target.path.isEmpty() && !target.useSelectedDevice ? QStringLiteral("rekordbox-copies")
-                                                               : QStringLiteral("rekordbox-backups"));
-    QString error;
-    bool oldYearOk = false;
-    bool newYearOk = false;
-    const int oldYear = previous.toInt(&oldYearOk);
-    const int newYear = value.toString().toInt(&newYearOk);
-    const auto saved = rating
-            ? mixxx::rekordbox::saveInlineRating(m_database, localId.toVariant().toInt(),
-                      oldRating, newRating, directory, true, target, &error)
-            : trackNumber
-            ? (oldYearOk && newYearOk
-                              ? mixxx::rekordbox::saveInlineTrackNumber(m_database, localId.toVariant().toInt(),
-                                        oldYear, newYear, directory, true, target, &error)
-                              : QString())
-            : year
-            ? (oldYearOk && newYearOk
-                              ? mixxx::rekordbox::saveInlineYear(m_database, localId.toVariant().toInt(),
-                                        oldYear, newYear, directory, true, target, &error)
-                              : QString())
-            : title
-            ? mixxx::rekordbox::saveInlineTitle(m_database, localId.toVariant().toInt(),
-                      previous, value.toString(), directory, true, target, &error)
-            : (artist || album || genre)
-            ? mixxx::rekordbox::saveInlineReference(m_database, localId.toVariant().toInt(),
-                      artist ? mixxx::rekordbox::ReferenceField::Artist
-                             : album ? mixxx::rekordbox::ReferenceField::Album : mixxx::rekordbox::ReferenceField::Genre,
-                      previous, value.toString(), directory, true, target, &error)
-            : mixxx::rekordbox::saveInlineComment(m_database, localId.toVariant().toInt(),
-                      previous, value.toString(), directory, true, target, &error);
-    if (saved.isEmpty()) {
-        QTimer::singleShot(0, this, [this, error] {
-            QMessageBox::warning(nullptr, tr("Rekordbox edit"),
-                    error.isEmpty() ? tr("Could not save. Check the source, backup folder and field value.")
-                                    : error);
-        });
+                                                               : QStringLiteral("."));
+    bool oldNumberOk = false;
+    bool newNumberOk = false;
+    const int oldNumber = previous.toInt(&oldNumberOk);
+    const int newNumber = value.toString().toInt(&newNumberOk);
+    if ((year || trackNumber) && (!oldNumberOk || !newNumberOk)) {
         return false;
     }
-    qInfo() << "Saved Rekordbox edit to" << saved;
-    m_commentCache->slotTracksAddedOrChanged({localId});
+    auto* feature = qobject_cast<RekordboxFeature*>(parent());
+    if (!feature || feature->m_playlistWritePending ||
+            feature->m_tracksFuture.isRunning() || feature->m_devicesFuture.isRunning()) {
+        return false;
+    }
+    using Field = RekordboxFeature::MetadataField;
+    const auto field = rating ? Field::Rating : comment ? Field::Comment
+            : artist ? Field::Artist : album ? Field::Album : genre ? Field::Genre
+            : title ? Field::Title : year ? Field::Year : Field::TrackNumber;
+    feature->queueMetadataEdit(field, localId.toVariant().toInt(),
+            rating ? QString::number(oldRating) : previous,
+            rating ? QString::number(newRating) : value.toString(), directory, target);
     return true;
+}
+
+void RekordboxFeature::queueMetadataEdit(MetadataField field, int localId,
+        const QString& previous, const QString& value, const QString& directory,
+        const mixxx::rekordbox::WriteTarget& target) {
+    const auto pool = m_pLibrary->dbConnectionPool();
+    ++m_pendingWrites;
+    using Result = QPair<QString, QString>;
+    auto* watcher = new QFutureWatcher<Result>(this);
+    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, localId] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        --m_pendingWrites;
+        if (result.first.isEmpty()) {
+            QMessageBox::warning(nullptr, tr("Rekordbox edit"),
+                    result.second.isEmpty() ? tr("Could not save. Check the source and field value.")
+                                            : result.second);
+        } else {
+            m_trackSource->slotTracksAddedOrChanged({TrackId(QVariant(localId))});
+        }
+    });
+    watcher->setFuture(QtConcurrent::run(&m_writePool,
+            [pool, field, localId, previous, value, directory, target]() -> Result {
+                const mixxx::DbConnectionPooler pooler(pool);
+                if (!pooler.isPooling()) {
+                    return {{}, QObject::tr("Could not open the library database.")};
+                }
+                const QSqlDatabase db = mixxx::DbConnectionPooled(pool);
+                QString error;
+                QString saved;
+                using namespace mixxx::rekordbox;
+                switch (field) {
+                case MetadataField::Comment:
+                    saved = saveInlineComment(db, localId, previous, value, directory, true, target, &error);
+                    break;
+                case MetadataField::Rating:
+                    saved = saveInlineRating(db, localId, previous.toInt(), value.toInt(), directory, true, target, &error);
+                    break;
+                case MetadataField::Year:
+                    saved = saveInlineYear(db, localId, previous.toInt(), value.toInt(), directory, true, target, &error);
+                    break;
+                case MetadataField::TrackNumber:
+                    saved = saveInlineTrackNumber(db, localId, previous.toInt(), value.toInt(), directory, true, target, &error);
+                    break;
+                case MetadataField::Title:
+                    saved = saveInlineTitle(db, localId, previous, value, directory, true, target, &error);
+                    break;
+                case MetadataField::Artist:
+                case MetadataField::Album:
+                case MetadataField::Genre:
+                    saved = saveInlineReference(db, localId,
+                            field == MetadataField::Artist ? ReferenceField::Artist
+                                    : field == MetadataField::Album ? ReferenceField::Album : ReferenceField::Genre,
+                            previous, value, directory, true, target, &error);
+                    break;
+                }
+                return {saved, error};
+            }));
+}
+
+void RekordboxFeature::reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget& target) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (m_pendingWrites) {
+        QMessageBox::information(nullptr, tr("Rekordbox"), tr("Wait for the current edits to finish."));
+        return;
+    }
+    ++m_pendingWrites;
+    m_playlistWritePending = true;
+    using namespace mixxx::rekordbox;
+    auto* preparation = new QFutureWatcher<LegacyReview>(this);
+    const auto directory = m_pConfig->getSettingsPath();
+    connect(preparation, &QFutureWatcher<LegacyReview>::finished, this,
+            [this, preparation, target, directory] {
+                const auto review = preparation->result();
+                preparation->deleteLater();
+                --m_pendingWrites;
+                m_playlistWritePending = false;
+                if (!review.plan.valid) {
+                    QMessageBox::warning(nullptr, tr("Review legacy metadata"),
+                            tr("Close rekordbox and select matching authorized USB exports. No changes were made."));
+                    return;
+                }
+                if (review.plan.changes.isEmpty()) {
+                    QMessageBox::information(nullptr, tr("Review legacy metadata"),
+                            tr("Artist, album and genre match for all tracks found in both exports."));
+                    return;
+                }
+                QMessageBox question(QMessageBox::Question, tr("Review legacy metadata"),
+                        tr("Copy these OneLibrary values to %1?")
+                                .arg(QDir::toNativeSeparators(QFileInfo(target.path).dir().filePath(QStringLiteral("export.pdb")))),
+                        QMessageBox::Yes | QMessageBox::Cancel);
+                question.setTextFormat(Qt::PlainText);
+                const auto details = review.plan.changes.join(QChar('\n'));
+                if (review.plan.changes.size() <= 8 && details.size() <= 1000) {
+                    question.setInformativeText(details);
+                } else {
+                    question.setInformativeText(tr("Review all %1 changes under Show Details.").arg(review.plan.changes.size()));
+                    question.setDetailedText(details);
+                }
+                question.setDefaultButton(QMessageBox::Cancel);
+                if (question.exec() != QMessageBox::Yes) {
+                    return;
+                }
+                ++m_pendingWrites;
+                m_playlistWritePending = true;
+                using Result = QPair<bool, QString>;
+                auto* watcher = new QFutureWatcher<Result>(this);
+                connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher] {
+                    const auto result = watcher->result();
+                    watcher->deleteLater();
+                    --m_pendingWrites;
+                    m_playlistWritePending = false;
+                    if (result.first) {
+                        QMessageBox::information(nullptr, tr("Review legacy metadata"), tr("Legacy metadata updated and verified."));
+                    } else {
+                        QMessageBox::warning(nullptr, tr("Review legacy metadata"), result.second);
+                    }
+                });
+                watcher->setFuture(QtConcurrent::run(&m_writePool, [target, review, directory]() -> Result {
+                    QString error;
+                    const bool saved = saveLegacyReview(target, review, directory, &error);
+                    return {saved, error};
+                }));
+            });
+    preparation->setFuture(QtConcurrent::run(&m_writePool, [target] { return prepareLegacyReview(target); }));
+#else
+    Q_UNUSED(target);
+#endif
 }
 
 void RekordboxPlaylistModel::initSortColumnMapping() {
@@ -1540,6 +1647,7 @@ RekordboxFeature::RekordboxFeature(
         UserSettingsPointer pConfig)
         : BaseExternalLibraryFeature(pLibrary, pConfig, QStringLiteral("rekordbox")),
           m_pSidebarModel(make_parented<TreeItemModel>(this)) {
+    m_writePool.setMaxThreadCount(1);
     QString tableName = kRekordboxLibraryTable;
     QString idColumn = LIBRARYTABLE_ID;
     QStringList columns = {
@@ -1592,9 +1700,7 @@ RekordboxFeature::RekordboxFeature(
     dropTable(database, kRekordboxLibraryTable);
 
     // Create new temporary Rekordbox database tables
-    createLibraryTable(database, kRekordboxLibraryTable);
-    createPlaylistsTable(database, kRekordboxPlaylistsTable);
-    createPlaylistTracksTable(database, kRekordboxPlaylistTracksTable);
+    mixxx::rekordbox::createDeviceTables(database);
     transaction.commit();
 
     connect(&m_devicesFutureWatcher,
@@ -1610,6 +1716,7 @@ RekordboxFeature::RekordboxFeature(
 }
 
 RekordboxFeature::~RekordboxFeature() {
+    m_writePool.waitForDone();
     m_devicesFuture.waitForFinished();
     m_tracksFuture.waitForFinished();
 
@@ -1631,9 +1738,680 @@ void RekordboxFeature::bindLibraryWidget(WLibrary* pLibraryWidget,
     pLibraryWidget->registerView("REKORDBOXHOME", pEdit);
 }
 
+void RekordboxFeature::addChildContextActions(QMenu* menu, const QModelIndex& index) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (!index.isValid() ||
+            !m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxCommentLab"), false)) {
+        return;
+    }
+    auto* item = static_cast<TreeItem*>(index.internalPointer());
+    if (!item || item->feature() != this || !item->parent()) {
+        return;
+    }
+    auto* device = item;
+    while (device->parent() && !device->parent()->isRoot()) {
+        device = device->parent();
+    }
+    const auto data = item->getData().toList();
+    const bool deviceRoot = item == device;
+    if (!deviceRoot && data.size() != 4) {
+        return;
+    }
+    const auto deviceData = device->getData().toList();
+    if (deviceData.isEmpty()) {
+        return;
+    }
+    const auto path = findRekordboxDatabasePath(deviceData[0].toString());
+    if (!path.endsWith(QStringLiteral("/exportLibrary.db"), Qt::CaseInsensitive)) {
+        return;
+    }
+    const auto id = deviceRoot ? quint32(0) : data[2].toUInt();
+    if (!deviceRoot && id == 0) {
+        return;
+    }
+    const bool allowWrites = m_pConfig->getValue(
+            ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false);
+    const auto target = mixxx::rekordbox::playlistWriteTarget(path, allowWrites);
+    mixxx::rekordbox::OneLibraryPlaylist expected{};
+    expected.id = id;
+    expected.folder = deviceRoot || data[3].toBool();
+    expected.name = item->getLabel();
+    if (!deviceRoot && item->parent() != device) {
+        expected.parent = item->parent()->getData().toList().value(2).toUInt();
+    }
+    const QPersistentModelIndex selected(index);
+    const auto addAction = [&](const QString& title, PlaylistAction operation) {
+        auto* action = menu->addAction(title);
+        action->setEnabled(!target.path.isEmpty());
+        connect(action, &QAction::triggered, this, [this, selected, target, expected, operation] {
+            if (selected.isValid()) {
+                editDevicePlaylist(operation, target, expected);
+            }
+        });
+    };
+    if (expected.folder) {
+        addAction(tr("New Playlist…"), PlaylistAction::Create);
+    } else {
+        addAction(tr("Rename Playlist…"), PlaylistAction::Rename);
+        addAction(tr("Delete Playlist…"), PlaylistAction::Delete);
+    }
+    menu->addSeparator();
+#else
+    Q_UNUSED(menu);
+    Q_UNUSED(index);
+#endif
+}
+
+Qt::ItemFlags RekordboxFeature::playlistFlags(const QModelIndex& index) const {
+    if (!editingEnabled()) {
+        return {};
+    }
+    auto* item = static_cast<TreeItem*>(index.internalPointer());
+    const auto data = item->getData().toList();
+    if (data.size() == 4) {
+        return data[3].toBool() ? Qt::ItemIsDropEnabled : Qt::ItemIsDragEnabled;
+    }
+    if (item->parent() && item->parent()->isRoot()) {
+        return Qt::ItemIsDropEnabled;
+    }
+    return {};
+}
+
+bool RekordboxFeature::movePlaylist(const QModelIndex& source,
+        const QModelIndex& parent, int row, bool apply) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (!playlistFlags(source).testFlag(Qt::ItemIsDragEnabled) ||
+            !playlistFlags(parent).testFlag(Qt::ItemIsDropEnabled) ||
+            m_tracksFuture.isRunning() || m_devicesFuture.isRunning()) {
+        return false;
+    }
+    auto* from = static_cast<TreeItem*>(source.internalPointer());
+    auto* to = static_cast<TreeItem*>(parent.internalPointer());
+    const auto device = [](TreeItem* node) {
+        while (!node->parent()->isRoot()) {
+            node = node->parent();
+        }
+        return node;
+    };
+    auto* root = device(from);
+    if (root != device(to) || row < -1 || row > to->childRows()) {
+        return false;
+    }
+    const int before = row == -1 ? to->childRows() : row;
+    if (from->parent() == to && (source.row() == before || source.row() + 1 == before)) {
+        return false;
+    }
+    if (!apply) {
+        return true;
+    }
+    const auto path = findRekordboxDatabasePath(root->getData().toList().value(0).toString());
+    const auto target = mixxx::rekordbox::playlistWriteTarget(path, true);
+    mixxx::rekordbox::OneLibraryPlaylist expected{};
+    expected.id = from->getData().toList().value(2).toUInt();
+    expected.name = from->getLabel();
+    expected.parent = from->parent()->getData().toList().value(2).toUInt();
+    const auto folder = to->getData().toList().value(2).toUInt();
+    QTimer::singleShot(0, this, [this, target, expected, before, folder] {
+        editDevicePlaylist(PlaylistAction::Move, target, expected, {}, before, folder);
+    });
+    return true;
+#else
+    Q_UNUSED(source);
+    Q_UNUSED(parent);
+    Q_UNUSED(row);
+    Q_UNUSED(apply);
+    return false;
+#endif
+}
+
+bool RekordboxFeature::editingEnabled() const {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    return m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxCommentLab"), false) &&
+            m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false);
+#else
+    return false;
+#endif
+}
+
+TrackModel::Capabilities RekordboxPlaylistModel::getCapabilities() const {
+    auto caps = BaseExternalPlaylistModel::getCapabilities();
+    const auto* feature = qobject_cast<RekordboxFeature*>(parent());
+    if (feature && feature->editingEnabled()) {
+        caps |= Capability::ReceiveDrops;
+        if (feature->m_activePlaylistId && currentSearch().isEmpty()) {
+            caps |= Capability::Reorder;
+        }
+    }
+    return caps;
+}
+
+void RekordboxPlaylistModel::reorderTracks(const QList<int>& rows, int before) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    auto* feature = qobject_cast<RekordboxFeature*>(parent());
+    if (!feature || !hasCapabilities(Capability::Reorder) || rows.isEmpty()) {
+        return;
+    }
+    QModelIndexList indices;
+    for (int row = 0; row < rowCount(); ++row) {
+        if (getFieldVariant(index(row, 0), ColumnCache::COLUMN_PLAYLISTTRACKSTABLE_POSITION).toInt() != row + 1) {
+            QMessageBox::information(QApplication::activeWindow(), tr("Reorder Playlist"),
+                    tr("Sort by playlist position in ascending order before moving tracks."));
+            return;
+        }
+    }
+    for (const auto row : rows) {
+        indices.append(index(row, 0));
+    }
+    const auto target = mixxx::rekordbox::playlistWriteTarget(feature->m_activeDevicePath, true);
+    const auto tracks = feature->selectedTracks(indices);
+    mixxx::rekordbox::OneLibraryPlaylist expected{};
+    expected.id = feature->m_activePlaylistId;
+    expected.parent = feature->m_activePlaylistParent;
+    expected.name = feature->m_activePlaylistName;
+    feature->editDevicePlaylist(RekordboxFeature::PlaylistAction::Reorder,
+            target, expected, tracks, before < 0 ? rowCount() : before);
+#else
+    Q_UNUSED(rows);
+    Q_UNUSED(before);
+#endif
+}
+
+bool RekordboxFeature::dragMoveAcceptChild(const QModelIndex& index, const QList<QUrl>& urls) {
+    auto* item = static_cast<TreeItem*>(index.internalPointer());
+    if (!item || !editingEnabled() || urls.isEmpty() || m_tracksFuture.isRunning()) {
+        return false;
+    }
+    const auto data = item->getData().toList();
+    if (data.size() != 4 || data[3].toBool() || data[2].toUInt() == m_activePlaylistId) {
+        return false;
+    }
+    while (item->parent() && !item->parent()->isRoot()) {
+        item = item->parent();
+    }
+    return findRekordboxDatabasePath(item->getData().toList().value(0).toString()) == m_activeDevicePath &&
+            !mixxx::rekordbox::playlistWriteTarget(m_activeDevicePath, true).path.isEmpty();
+}
+
+bool RekordboxFeature::dropAcceptChild(const QModelIndex& index,
+        const QList<QUrl>& urls, QObject* source) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    auto* view = qobject_cast<QAbstractItemView*>(source);
+    if (!view || view->model() != m_pRekordboxPlaylistModel.get() || !dragMoveAcceptChild(index, urls)) {
+        return false;
+    }
+    const auto tracks = selectedTracks(view->selectionModel()->selectedRows());
+    if (tracks.isEmpty() || tracks.size() != urls.size()) {
+        return false;
+    }
+    for (int i = 0; i < tracks.size(); ++i) {
+        if (!urls[i].isLocalFile() || QDir::fromNativeSeparators(urls[i].toLocalFile()) !=
+                        QDir::fromNativeSeparators(tracks[i].location)) {
+            return false;
+        }
+    }
+    auto* item = static_cast<TreeItem*>(index.internalPointer());
+    mixxx::rekordbox::OneLibraryPlaylist expected{};
+    expected.id = item->getData().toList()[2].toUInt();
+    expected.parent = item->parent()->getData().toList().value(2).toUInt();
+    expected.name = item->getLabel();
+    const auto target = mixxx::rekordbox::playlistWriteTarget(m_activeDevicePath, true);
+    editDevicePlaylist(PlaylistAction::DropTracks, target, expected, tracks);
+    return true;
+#else
+    Q_UNUSED(index);
+    Q_UNUSED(urls);
+    Q_UNUSED(source);
+    return false;
+#endif
+}
+
+QVector<RekordboxFeature::SelectedTrack> RekordboxFeature::selectedTracks(const QModelIndexList& indices) const {
+    auto rows = indices;
+    std::sort(rows.begin(), rows.end(), [](const QModelIndex& a, const QModelIndex& b) {
+        return a.row() < b.row();
+    });
+    QVector<SelectedTrack> tracks;
+    QSqlQuery query(m_pTrackCollection->database());
+    query.prepare(QStringLiteral("SELECT rb_id,pdb_path,location FROM rekordbox_library WHERE id=?"));
+    for (const auto& index : rows) {
+        if (!index.isValid() || index.model() != m_pRekordboxPlaylistModel.get()) {
+            return {};
+        }
+        const auto localId = m_pRekordboxPlaylistModel->BaseSqlTableModel::getTrackId(index);
+        query.bindValue(0, localId.toVariant());
+        if (!localId.isValid() || !query.exec() || !query.next() ||
+                query.value(1).toString().compare(m_activeDevicePath, Qt::CaseInsensitive) != 0) {
+            return {};
+        }
+        bool positionOk = false;
+        const int position = m_pRekordboxPlaylistModel->getFieldVariant(
+                index, ColumnCache::COLUMN_PLAYLISTTRACKSTABLE_POSITION).toInt(&positionOk);
+        tracks.push_back({query.value(0).toUInt(), positionOk ? position : 0, query.value(2).toString()});
+        query.finish();
+    }
+    return tracks;
+}
+
+void RekordboxFeature::addMembershipActions(QMenu* menu, const QModelIndexList& indices) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (indices.isEmpty() || !m_activeDevicePath.endsWith(QStringLiteral("/exportLibrary.db"), Qt::CaseInsensitive) ||
+            !m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxCommentLab"), false) ||
+            !m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false)) {
+        return;
+    }
+    const auto target = mixxx::rekordbox::playlistWriteTarget(m_activeDevicePath, true);
+    if (target.path.isEmpty()) {
+        return;
+    }
+    const auto tracks = selectedTracks(indices);
+    if (tracks.isEmpty()) {
+        return;
+    }
+    mixxx::rekordbox::OneLibraryPlaylist expected{};
+    expected.id = m_activePlaylistId;
+    expected.parent = m_activePlaylistParent;
+    expected.name = m_activePlaylistName;
+    auto* separator = menu->addSeparator();
+    connect(menu, &QMenu::aboutToHide, separator, &QObject::deleteLater);
+    const auto addAction = [&](const QString& title, PlaylistAction operation) {
+        auto* action = menu->addAction(title);
+        connect(menu, &QMenu::aboutToHide, action, &QObject::deleteLater);
+        connect(action, &QAction::triggered, this, [this, operation, target, expected, tracks] {
+            editDevicePlaylist(operation, target, expected, tracks);
+        });
+    };
+    addAction(tr("Add to Rekordbox Playlist…"), PlaylistAction::AddTracks);
+    if (expected.id) {
+        addAction(tr("Remove from Rekordbox Playlist…"), PlaylistAction::RemoveTracks);
+    }
+#else
+    Q_UNUSED(menu);
+    Q_UNUSED(indices);
+#endif
+}
+
+void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
+        const mixxx::rekordbox::WriteTarget& target,
+        const mixxx::rekordbox::OneLibraryPlaylist& expected,
+        const QVector<SelectedTrack>& tracks, int before, quint32 destinationFolder) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    if (m_pendingWrites) {
+        QMessageBox::information(nullptr, tr("Playlist"), tr("Wait for the current Rekordbox edits to finish."));
+        return;
+    }
+    auto* window = QApplication::activeWindow();
+    const auto& path = target.path;
+    if (target.path.isEmpty() || !target.matchesDevice || !target.readyToWrite ||
+            m_tracksFuture.isRunning() || m_devicesFuture.isRunning()) {
+        QMessageBox::warning(window, tr("Playlist"),
+                tr("Close rekordbox and wait for the device scan before editing."));
+        return;
+    }
+    mixxx::FileInfo info(path);
+    if (!Sandbox::askForAccess(&info)) {
+        return;
+    }
+    QString name;
+    if (action == PlaylistAction::Create || action == PlaylistAction::Rename) {
+        bool accepted = false;
+        name = QInputDialog::getText(window, action == PlaylistAction::Create ? tr("New Playlist") : tr("Rename Playlist"),
+                tr("Playlist name"), QLineEdit::Normal,
+                action == PlaylistAction::Rename ? expected.name : QString{}, &accepted);
+        if (!accepted) {
+            return;
+        }
+    }
+    ++m_pendingWrites;
+    m_playlistWritePending = true;
+    using Prepared = QPair<QByteArray, mixxx::rekordbox::OneLibraryContents>;
+    auto* preparation = new QFutureWatcher<Prepared>(this);
+    connect(preparation, &QFutureWatcher<Prepared>::finished, this,
+            [this, preparation, action, target, expected, tracks, before, destinationFolder, name, path]() mutable {
+        auto prepared = preparation->result();
+        preparation->deleteLater();
+        --m_pendingWrites;
+        m_playlistWritePending = false;
+        auto* window = QApplication::activeWindow();
+        const auto& original = prepared.first;
+        const auto& contents = prepared.second;
+        if (!contents.valid) {
+            QMessageBox::warning(window, tr("Playlist"),
+                    tr("The authorized USB database is unavailable. Close rekordbox and reload the device."));
+            return;
+        }
+        mixxx::rekordbox::OneLibraryPlaylist current{};
+        bool found = (action == PlaylistAction::Create && expected.id == 0 && contents.valid) ||
+                action == PlaylistAction::AddTracks;
+        for (const auto& item : contents.playlists) {
+            if (item.id == expected.id && item.parent == expected.parent &&
+                    item.name == expected.name && item.folder == expected.folder) {
+                current = item;
+                found = true;
+                break;
+            }
+        }
+        QVector<quint32> selectedIds;
+        if (!tracks.isEmpty() || action == PlaylistAction::DropTracks || action == PlaylistAction::Reorder) {
+            for (const auto& track : tracks) {
+                selectedIds.push_back(track.id);
+            }
+        }
+        if (action == PlaylistAction::AddTracks && contents.valid) {
+            QMap<quint32, QString> paths;
+            QMap<quint32, quint32> parents;
+            for (const auto& item : contents.playlists) {
+                parents.insert(item.id, item.parent);
+                paths.insert(item.id, item.name);
+            }
+            for (const auto& item : contents.playlists) {
+                if (item.folder) {
+                    continue;
+                }
+                QSet<quint32> visited;
+                auto parent = item.parent;
+                while (parent && paths.contains(parent) && !visited.contains(parent)) {
+                    visited.insert(parent);
+                    paths[item.id].prepend(paths.value(parent) + QStringLiteral(" / "));
+                    parent = parents.value(parent);
+                }
+            }
+            QHash<QString, int> counts;
+            for (const auto& label : paths) {
+                ++counts[label];
+            }
+            QVector<mixxx::rekordbox::OneLibraryPlaylist> choices;
+            QStringList labels;
+            for (const auto& item : contents.playlists) {
+                if (!item.folder) {
+                    choices.push_back(item);
+                    const auto label = paths.value(item.id);
+                    labels.push_back(counts.value(label) > 1
+                                    ? tr("%1 (ID %2)").arg(label).arg(item.id)
+                                    : label);
+                }
+            }
+            if (labels.isEmpty()) {
+                QMessageBox::information(window, tr("Playlist"), tr("No playlists are available on this device."));
+                return;
+            }
+            bool accepted = false;
+            const auto label = QInputDialog::getItem(window, tr("Add to Rekordbox Playlist"),
+                    tr("Playlist"), labels, 0, false, &accepted);
+            const int choice = labels.indexOf(label);
+            if (!accepted || choice < 0) {
+                return;
+            }
+            current = choices[choice];
+            name = current.name;
+        }
+        if (!found || !contents.valid) {
+            QMessageBox::warning(window, tr("Playlist"), tr("The playlist changed. Reload the device."));
+            return;
+        }
+        auto ordered = current.tracks.values();
+        if (action == PlaylistAction::DropTracks || action == PlaylistAction::AddTracks) {
+            name = current.name;
+            ordered.append(selectedIds);
+        } else if (action == PlaylistAction::Reorder || action == PlaylistAction::RemoveTracks) {
+            QSet<int> positions;
+            for (qsizetype i = 0; i < tracks.size(); ++i) {
+                const int position = tracks[i].position;
+                if (position < 1 || position > ordered.size() || positions.contains(position) ||
+                        ordered[position - 1] != selectedIds[i]) {
+                    QMessageBox::warning(window, tr("Playlist"), tr("The playlist changed. Reload the device."));
+                    return;
+                }
+                positions.insert(position);
+            }
+            if (action == PlaylistAction::Reorder &&
+                    (ordered.size() != m_pRekordboxPlaylistModel->rowCount() || before < 0 || before > ordered.size())) {
+                return;
+            }
+            for (int i = ordered.size(); i > 0; --i) {
+                if (positions.contains(i)) {
+                    ordered.removeAt(i - 1);
+                    if (i <= before) {
+                        --before;
+                    }
+                }
+            }
+            if (action == PlaylistAction::Reorder) {
+                for (const auto id : selectedIds) {
+                    ordered.insert(before++, id);
+                }
+                if (ordered == current.tracks.values()) {
+                    return;
+                }
+            }
+            name = current.name;
+        }
+        QString message;
+        const auto destination = QDir::toNativeSeparators(path);
+        switch (action) {
+        case PlaylistAction::Move:
+        case PlaylistAction::Reorder:
+        case PlaylistAction::DropTracks:
+            break;
+        case PlaylistAction::Create:
+            message = tr("Create playlist “%1” on %2?").arg(name, destination);
+            break;
+        case PlaylistAction::Rename:
+            message = tr("Rename “%1” to “%2” on %3?").arg(current.name, name, destination);
+            break;
+        case PlaylistAction::Delete:
+            message = tr("Delete playlist “%1” from %2? Its audio files will remain on the device.")
+                              .arg(current.name, destination);
+            break;
+        case PlaylistAction::AddTracks:
+            message = tr("Add the selection to “%1” on %2? Selected tracks: %n", nullptr, tracks.size())
+                              .arg(name, destination);
+            break;
+        case PlaylistAction::RemoveTracks:
+            message = tr("Remove the selection from “%1” on %2? Selected tracks: %n. Audio files will stay on the device.",
+                    nullptr, tracks.size()).arg(name, destination);
+            break;
+        }
+        if (!message.isEmpty()) {
+            QMessageBox confirm(QMessageBox::Question, tr("Playlist"), message,
+                    QMessageBox::Yes | QMessageBox::Cancel, window);
+            confirm.setTextFormat(Qt::PlainText);
+            confirm.setDefaultButton(QMessageBox::Cancel);
+            if (confirm.exec() != QMessageBox::Yes) {
+                return;
+            }
+        }
+        const auto directory = m_pConfig->getSettingsPath();
+        if (!m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false)) {
+            return;
+        }
+        ++m_pendingWrites;
+        m_playlistWritePending = true;
+        using Result = QPair<bool, QString>;
+        auto* watcher = new QFutureWatcher<Result>(this);
+        const auto devicePath = path;
+        const auto playlistId = current.id;
+        const auto parentId = expected.id;
+        connect(watcher, &QFutureWatcher<Result>::finished, this,
+                [this, watcher, action, devicePath, playlistId, parentId, name] {
+                    const auto result = watcher->result();
+                    watcher->deleteLater();
+                    --m_pendingWrites;
+                    m_playlistWritePending = false;
+                    if (!result.first) {
+                        QMessageBox::warning(nullptr, tr("Playlist"),
+                                result.second.isEmpty() ? tr("Could not save the playlist.") : result.second);
+                    } else if (action == PlaylistAction::Create) {
+                        refreshDevice(devicePath, 0, parentId, name);
+                    } else {
+                        refreshDevice(devicePath, action == PlaylistAction::Delete ? 0 : playlistId);
+                    }
+                });
+        watcher->setFuture(QtConcurrent::run(&m_writePool,
+                [target, original, directory, action, expected, current, name, ordered, destinationFolder, before]() -> Result {
+                    using namespace mixxx::rekordbox;
+                    QByteArray edited;
+                    switch (action) {
+                    case PlaylistAction::Create:
+                        if (expected.folder) {
+                            edited = createOneLibraryPlaylist(original, expected.id, name);
+                        }
+                        break;
+                    case PlaylistAction::Rename:
+                        if (!current.folder) {
+                            edited = renameOneLibraryPlaylist(original, current.id, current.name, name);
+                        }
+                        break;
+                    case PlaylistAction::Delete:
+                        if (!current.folder) {
+                            edited = removeOneLibraryPlaylist(original, current);
+                        }
+                        break;
+                    case PlaylistAction::Move:
+                        edited = moveOneLibraryPlaylist(original, current, destinationFolder, before);
+                        break;
+                    case PlaylistAction::DropTracks:
+                    case PlaylistAction::AddTracks:
+                    case PlaylistAction::Reorder:
+                    case PlaylistAction::RemoveTracks:
+                        edited = setOneLibraryPlaylistTracks(original, current.id, current.tracks, ordered);
+                        break;
+                    }
+                    if (edited.isEmpty()) {
+                        return {false, QObject::tr("Could not update the playlist. Check the name and reload the device.")};
+                    }
+                    QString error;
+                    const bool saved = savePlaylistChanges(target, original, edited, directory, &error);
+                    return {saved, error};
+                }));
+    });
+    preparation->setFuture(QtConcurrent::run(&m_writePool, [target, path, tracks, action]() -> Prepared {
+        QFile file(path);
+        if (!target.matchesDevice || !target.matchesDevice() ||
+                !target.readyToWrite || !target.readyToWrite() ||
+                mixxx::rekordbox::hasOneLibrarySidecars(path) ||
+                !file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024 * 1024) {
+            return {};
+        }
+        const auto original = file.readAll();
+        if (file.error() != QFileDevice::NoError || original.size() != file.size() ||
+                mixxx::rekordbox::hasOneLibrarySidecars(path)) {
+            return {};
+        }
+        file.close();
+        auto contents = mixxx::rekordbox::readOneLibrary(original);
+        if (!contents.valid) {
+            return {};
+        }
+        if (!tracks.isEmpty() || action == PlaylistAction::DropTracks || action == PlaylistAction::Reorder) {
+            QDir device(QFileInfo(path).absolutePath());
+            if (tracks.isEmpty() || !device.cdUp() || !device.cdUp()) {
+                return {};
+            }
+            QHash<quint32, QString> sourcePaths;
+            for (const auto& item : contents.tracks) {
+                sourcePaths.insert(item.id, item.path);
+            }
+            for (const auto& track : tracks) {
+                const auto location = mixxx::rekordbox::resolveOneLibraryPath(device, sourcePaths.value(track.id));
+                if (location.isEmpty() ||
+                        location.compare(QDir::fromNativeSeparators(track.location), Qt::CaseInsensitive) != 0) {
+                    return {};
+                }
+            }
+        }
+        return {original, contents};
+    }));
+#else
+    Q_UNUSED(action);
+    Q_UNUSED(target);
+    Q_UNUSED(expected);
+    Q_UNUSED(tracks);
+    Q_UNUSED(before);
+    Q_UNUSED(destinationFolder);
+#endif
+}
+
+void RekordboxFeature::refreshDevice(const QString& path, quint32 playlistId,
+        quint32 parentId, const QString& createdName) {
+    auto* root = m_pSidebarModel->getRootItem();
+    for (int i = 0; i < root->childRows(); ++i) {
+        auto* child = root->child(i);
+        auto data = child->getData().toList();
+        const auto device = data.value(0).toString();
+        if (findRekordboxDatabasePath(device).compare(path, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        auto db = m_pTrackCollection->database();
+        clearLastRightClickedIndex();
+        clearDeviceTables(db, child);
+        data[1] = IS_RECORDBOX_DEVICE;
+        std::vector<std::unique_ptr<TreeItem>> replacement;
+        replacement.push_back(std::make_unique<TreeItem>(child->getLabel(), data));
+        m_pSidebarModel->removeRows(i, 1);
+        m_pSidebarModel->insertTreeItemRows(std::move(replacement), i);
+        const QPersistentModelIndex deviceIndex(m_pSidebarModel->index(i, 0));
+        selectAndActivate(deviceIndex);
+        if ((playlistId || !createdName.isEmpty()) && m_tracksFutureWatcher.isStarted()) {
+            connect(&m_tracksFutureWatcher, &QFutureWatcher<QString>::finished, this,
+                    [this, deviceIndex, device, playlistId, parentId, createdName] {
+                        if (!deviceIndex.isValid() || m_tracksFuture.isCanceled() ||
+                                m_tracksFuture.resultCount() == 0 || m_tracksFuture.result() != device) {
+                            return;
+                        }
+                        QModelIndexList pending{deviceIndex};
+                        while (!pending.isEmpty()) {
+                            const auto parent = pending.takeLast();
+                            const auto folderId = parent.data(TreeItemModel::kDataRole).toList().value(2).toUInt();
+                            for (int row = 0; row < m_pSidebarModel->rowCount(parent); ++row) {
+                                const auto index = m_pSidebarModel->index(row, 0, parent);
+                                const auto node = index.data(TreeItemModel::kDataRole).toList();
+                                if (node.value(3).toBool()) {
+                                    pending.append(index);
+                                } else if (playlistId ? node.value(2).toUInt() == playlistId
+                                                      : folderId == parentId && index.data().toString() == createdName) {
+                                    selectAndActivate(index);
+                                    return;
+                                }
+                            }
+                        }
+                    }, Qt::SingleShotConnection);
+        }
+        return;
+    }
+    activate();
+}
+
 void RekordboxFeature::htmlLinkClicked(const QUrl& link) {
     if (QString(link.path()) == "refresh") {
         activate();
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    } else if (link.path() == QStringLiteral("references")) {
+        auto* window = QApplication::activeWindow();
+        if (!m_pConfig->getValue(ConfigKey("[Library]", "EnableRekordboxCommentLab"), false)) {
+            QMessageBox::information(window, tr("Rekordbox"),
+                    tr("Enable experimental Rekordbox editing in Library preferences first."));
+            return;
+        }
+        if (m_pendingWrites || m_tracksFuture.isRunning() || m_devicesFuture.isRunning()) {
+            QMessageBox::information(window, tr("Rekordbox"),
+                    tr("Wait for the device scan to finish and try again."));
+            return;
+        }
+        const bool allowWrites = m_pConfig->getValue(
+                ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false);
+        auto path = mixxx::rekordbox::configuredWriteTarget(allowWrites).path;
+        if (path.isEmpty()) {
+            path = QFileDialog::getOpenFileName(window, tr("Select a OneLibrary export or local copy"),
+                    QDir(m_pConfig->getSettingsPath()).filePath(QStringLiteral("rekordbox-copies")),
+                    tr("OneLibrary databases (*.db)"));
+        }
+        if (path.isEmpty()) {
+            return;
+        }
+        path = QDir::cleanPath(path);
+        const auto target = mixxx::rekordbox::playlistWriteTarget(path, allowWrites);
+        reviewLegacyMetadata(target);
+#endif
     } else {
         qDebug() << "Unknown link clicked" << link;
     }
@@ -1694,6 +2472,10 @@ QString RekordboxFeature::formatRootViewHtml() const {
     QString html;
     QString refreshLink = tr("Check for attached Rekordbox USB / SD devices (refresh)");
     html.append(QString("<h2>%1</h2>").arg(title));
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    html.append(QStringLiteral("<p><a style=\"color:#0496FF;\" href=\"references\">%1</a></p>")
+                        .arg(tr("Review legacy artist, album and genre differences…")));
+#endif
     html.append(QString("<p>%1</p>").arg(summary));
     html.append(QString("<ul>"));
     for (const auto& item : std::as_const(items)) {
@@ -1716,6 +2498,9 @@ void RekordboxFeature::activate() {
     qDebug() << "RekordboxFeature::activate()";
 
     // Let a worker thread do the XML parsing
+    if (m_pendingWrites) {
+        return;
+    }
     m_devicesFuture = QtConcurrent::run(findRekordboxDevices);
     m_devicesFutureWatcher.setFuture(m_devicesFuture);
     m_title = tr("(loading) Rekordbox");
@@ -1737,6 +2522,17 @@ void RekordboxFeature::activateChild(const QModelIndex& index) {
     if (!(item && item->getData().isValid())) {
         return;
     }
+    auto* device = item;
+    while (device->parent() && !device->parent()->isRoot()) {
+        device = device->parent();
+    }
+    const auto nodeData = item->getData().toList();
+    m_activeDevicePath = findRekordboxDatabasePath(device->getData().toList().value(0).toString());
+    m_activePlaylistId = item != device && nodeData.size() == 4 && !nodeData[3].toBool()
+            ? nodeData[2].toUInt() : 0;
+    m_activePlaylistParent = item->parent() != device && item != device
+            ? item->parent()->getData().toList().value(2).toUInt() : 0;
+    m_activePlaylistName = m_activePlaylistId ? item->getLabel() : QString{};
 
     // TreeItem list data holds 2 values in a QList and have different meanings.
     // If the 2nd QList element IS_RECORDBOX_DEVICE, the 1st element is the
@@ -1752,6 +2548,9 @@ void RekordboxFeature::activateChild(const QModelIndex& index) {
              << " playlist: " << playlist << " doParseDeviceDB: " << doParseDeviceDB;
 
     if (doParseDeviceDB) {
+        if (m_pendingWrites) {
+            return;
+        }
         qDebug() << "Parse Rekordbox Device DB: " << playlist;
 
         // parseDeviceDB() runs on a worker thread, which must not show the
@@ -1796,9 +2595,7 @@ void RekordboxFeature::onRekordboxDevicesFound() {
         dropTable(database, kRekordboxLibraryTable);
 
         // Create new temporary Rekordbox database tables
-        createLibraryTable(database, kRekordboxLibraryTable);
-        createPlaylistsTable(database, kRekordboxPlaylistsTable);
-        createPlaylistTracksTable(database, kRekordboxPlaylistTracksTable);
+        mixxx::rekordbox::createDeviceTables(database);
 
         transaction.commit();
 
@@ -1870,6 +2667,13 @@ void RekordboxFeature::onTracksFound() {
 
     qDebug() << "Show Rekordbox Device Playlist: " << devicePlaylist;
 
+    m_activePlaylistId = 0;
+    m_activePlaylistParent = 0;
+    m_activePlaylistName.clear();
+    m_activeDevicePath = devicePlaylist.isEmpty() ? QString{} : findRekordboxDatabasePath(devicePlaylist);
+    if (devicePlaylist.isEmpty()) {
+        return;
+    }
     m_pRekordboxPlaylistModel->setPlaylist(devicePlaylist);
     emit showTrackModel(m_pRekordboxPlaylistModel);
 }

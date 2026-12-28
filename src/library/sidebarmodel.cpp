@@ -1,6 +1,8 @@
 #include "library/sidebarmodel.h"
 
+#include <QMimeData>
 #include <QTimer>
+#include "library/rekordbox/rekordboxfeature.h"
 #include <QUrl>
 
 #include "library/libraryfeature.h"
@@ -447,6 +449,65 @@ void SidebarModel::deleteItem(const QModelIndex& index) {
             pFeature->deleteItem(index);
         }
     }
+}
+
+namespace {
+class SidebarPlaylistDrag final : public QMimeData {
+  public:
+    QPersistentModelIndex source;
+};
+
+RekordboxFeature* playlistFeature(const QModelIndex& index) {
+    if (!index.isValid() || index.internalPointer() == index.model()) {
+        return nullptr;
+    }
+    auto* item = static_cast<TreeItem*>(index.internalPointer());
+    return item ? qobject_cast<RekordboxFeature*>(item->feature()) : nullptr;
+}
+}
+
+Qt::ItemFlags SidebarModel::flags(const QModelIndex& index) const {
+    auto flags = QAbstractItemModel::flags(index);
+    if (auto* feature = playlistFeature(index)) {
+        flags |= feature->playlistFlags(index);
+    }
+    return flags;
+}
+
+Qt::DropActions SidebarModel::supportedDropActions() const {
+    return Qt::MoveAction | Qt::CopyAction;
+}
+
+QStringList SidebarModel::mimeTypes() const {
+    return {QStringLiteral("application/x-mixxx-device-playlist")};
+}
+
+QMimeData* SidebarModel::mimeData(const QModelIndexList& indexes) const {
+    if (indexes.size() != 1 || !flags(indexes.first()).testFlag(Qt::ItemIsDragEnabled)) {
+        return nullptr;
+    }
+    auto* drag = new SidebarPlaylistDrag;
+    drag->source = indexes.first();
+    drag->setData(mimeTypes().first(), QByteArrayLiteral("playlist"));
+    return drag;
+}
+
+bool SidebarModel::canDropMimeData(const QMimeData* data, Qt::DropAction action,
+        int row, int column, const QModelIndex& parent) const {
+    const auto* drag = dynamic_cast<const SidebarPlaylistDrag*>(data);
+    auto* feature = playlistFeature(parent);
+    return drag && action == Qt::MoveAction && column <= 0 && feature &&
+            drag->source.model() == this && playlistFeature(drag->source) == feature &&
+            feature->movePlaylist(drag->source, parent, row, false);
+}
+
+bool SidebarModel::dropMimeData(const QMimeData* data, Qt::DropAction action,
+        int row, int column, const QModelIndex& parent) {
+    if (!canDropMimeData(data, action, row, column, parent)) {
+        return false;
+    }
+    const auto source = static_cast<const SidebarPlaylistDrag*>(data)->source;
+    return playlistFeature(parent)->movePlaylist(source, parent, row, true);
 }
 
 bool SidebarModel::dropAccept(const QModelIndex& index, const QList<QUrl>& urls, QObject* pSource) {

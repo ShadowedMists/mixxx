@@ -48,12 +48,18 @@ DlgPrefLibrary::DlgPrefLibrary(
     if (!writeTarget.path.isEmpty()) {
         checkBox_rekordbox_comments->setText(
                 tr("Enable experimental metadata writes to %1").arg(writeTarget.path));
-        label_4->setText(tr("Close rekordbox before editing. Each USB edit creates a local database backup. Audio tags remain unchanged."));
+        label_4->setText(tr("Close rekordbox before editing. Audio tags remain unchanged."));
     }
     connect(checkBox_rekordbox_comments, &QCheckBox::toggled,
             pushButton_rekordbox_comments, &QPushButton::setEnabled);
     connect(checkBox_rekordbox_comments, &QCheckBox::toggled,
             checkBox_rekordbox_usb_writes, &QCheckBox::setEnabled);
+    const auto updateMediaMovesEnabled = [this] {
+        checkBox_rekordbox_move_media->setEnabled(checkBox_rekordbox_comments->isChecked() &&
+                checkBox_rekordbox_usb_writes->isChecked());
+    };
+    connect(checkBox_rekordbox_usb_writes, &QCheckBox::toggled, this, updateMediaMovesEnabled);
+    connect(checkBox_rekordbox_comments, &QCheckBox::toggled, this, updateMediaMovesEnabled);
     connect(pushButton_rekordbox_comments, &QPushButton::clicked, this, [this] {
         if (!checkBox_rekordbox_comments->isChecked()) {
             return;
@@ -347,6 +353,7 @@ void DlgPrefLibrary::slotResetToDefaults() {
     checkBox_show_traktor->setChecked(true);
     checkBox_rekordbox_comments->setChecked(false);
     checkBox_rekordbox_usb_writes->setChecked(false);
+    checkBox_rekordbox_move_media->setChecked(false);
     checkBox_show_rekordbox->setChecked(true);
 }
 
@@ -385,6 +392,10 @@ void DlgPrefLibrary::slotUpdate() {
     checkBox_rekordbox_usb_writes->setChecked(m_pConfig->getValue(
             ConfigKey("[Library]", "EnableRekordboxUsbWrites"), false));
     checkBox_rekordbox_usb_writes->setEnabled(checkBox_rekordbox_comments->isChecked());
+    checkBox_rekordbox_move_media->setChecked(m_pConfig->getValue(
+            ConfigKey("[Library]", "MoveRekordboxMedia"), false));
+    checkBox_rekordbox_move_media->setEnabled(checkBox_rekordbox_comments->isChecked() &&
+            checkBox_rekordbox_usb_writes->isChecked());
     checkBox_show_rekordbox->setChecked(m_pConfig->getValue(
             ConfigKey("[Library]", "ShowRekordboxLibrary"), true));
     checkBox_show_serato->setChecked(m_pConfig->getValue(
@@ -679,6 +690,8 @@ void DlgPrefLibrary::slotApply() {
             ConfigValue((int)checkBox_rekordbox_comments->isChecked()));
     m_pConfig->set(ConfigKey("[Library]", "EnableRekordboxUsbWrites"),
             ConfigValue((int)checkBox_rekordbox_usb_writes->isChecked()));
+    m_pConfig->set(ConfigKey("[Library]", "MoveRekordboxMedia"),
+            ConfigValue((int)checkBox_rekordbox_move_media->isChecked()));
     m_pConfig->set(ConfigKey("[Library]", "ShowRekordboxLibrary"),
             ConfigValue((int)checkBox_show_rekordbox->isChecked()));
     m_pConfig->set(ConfigKey("[Library]", "ShowSeratoLibrary"),

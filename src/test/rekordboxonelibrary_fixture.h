@@ -34,11 +34,11 @@ inline QByteArray exampleOneLibrary(const QString& path) {
                     "INSERT INTO key VALUES(1,'Am');"
                     "INSERT INTO content VALUES(1,'First','FIRST',1,1,1,'Original',2,2020,1,"
                     "'/Contents/first.mp3','/PIONEER/first.dat',1,12000,320,180);"
-                    "INSERT INTO content VALUES(2,'Second','SECOND',1,1,1,'Other',0,0,0,"
+                    "INSERT INTO content VALUES(2,'Second','SECOND',1,1,1,'Other',NULL,NULL,NULL,"
                     "'/Contents/second.mp3','',1,12100,320,190);"
                     "INSERT INTO playlist VALUES(1,0,0,'Set',1);"
                     "INSERT INTO playlist VALUES(2,1,0,'Opening',0);"
-                    "INSERT INTO playlist_content VALUES(2,1,1);",
+                    "INSERT INTO playlist_content VALUES(2,1,7),(2,2,3),(2,1,1);",
                     nullptr, nullptr, nullptr) == SQLITE_OK;
     sqlite3_close(db);
     QFile file(path);

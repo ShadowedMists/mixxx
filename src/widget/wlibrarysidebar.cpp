@@ -20,7 +20,8 @@ WLibrarySidebar::WLibrarySidebar(QWidget* parent)
     setHeaderHidden(true);
     setSelectionMode(QAbstractItemView::SingleSelection);
     //Drag and drop setup
-    setDragEnabled(false);
+    setDragEnabled(true);
+    setDefaultDropAction(Qt::MoveAction);
     setDragDropMode(QAbstractItemView::DragDrop);
     setDropIndicatorShown(true);
     setAcceptDrops(true);
@@ -46,6 +47,10 @@ void WLibrarySidebar::contextMenuEvent(QContextMenuEvent* pEvent) {
 
 /// Drag enter event, happens when a dragged item enters the track sources view
 void WLibrarySidebar::dragEnterEvent(QDragEnterEvent* pEvent) {
+    if (pEvent->source() == this) {
+        QTreeView::dragEnterEvent(pEvent);
+        return;
+    }
     qDebug() << "WLibrarySidebar::dragEnterEvent" << pEvent->mimeData()->formats();
     resetHoverIndexAndDragMoveResult();
     if (pEvent->mimeData()->hasUrls()) {
@@ -76,6 +81,10 @@ void WLibrarySidebar::dragLeaveEvent(QDragLeaveEvent* pEvent) {
 
 /// Drag move event, happens when a dragged item hovers over the track sources view...
 void WLibrarySidebar::dragMoveEvent(QDragMoveEvent* pEvent) {
+    if (pEvent->source() == this) {
+        QTreeView::dragMoveEvent(pEvent);
+        return;
+    }
     // qDebug() << "WLibrarySidebar::dragMoveEvent" << pEvent->mimeData()->formats();
     toggleDragHoverPropertyAndUpdateStyle(true);
 
@@ -104,13 +113,6 @@ void WLibrarySidebar::dragMoveEvent(QDragMoveEvent* pEvent) {
     }
 
     const QList<QUrl> urls = pEvent->mimeData()->urls();
-    // Drag and drop within this widget
-    if ((pEvent->source() == this) && (pEvent->possibleActions() & Qt::MoveAction)) {
-        // Do nothing.
-        m_lastDragMoveAccepted = false;
-        pEvent->ignore();
-        return;
-    }
 
     SidebarModel* pSidebarModel = qobject_cast<SidebarModel*>(model());
     VERIFY_OR_DEBUG_ASSERT(pSidebarModel) {
@@ -144,17 +146,15 @@ void WLibrarySidebar::timerEvent(QTimerEvent* pEvent) {
 
 // Drag-and-drop "drop" event. Occurs when something is dropped onto the track sources view
 void WLibrarySidebar::dropEvent(QDropEvent* pEvent) {
+    if (pEvent->source() == this) {
+        QTreeView::dropEvent(pEvent);
+        return;
+    }
     // qDebug() << "WLibrarySidebar::dropEvent";
     resetHoverIndexAndDragMoveResult();
     toggleDragHoverPropertyAndUpdateStyle(false);
 
     if (!pEvent->mimeData()->hasUrls()) {
-        pEvent->ignore();
-        return;
-    }
-    // Drag and drop within this widget
-    if ((pEvent->source() == this) && (pEvent->possibleActions() & Qt::MoveAction)) {
-        // Do nothing.
         pEvent->ignore();
         return;
     }

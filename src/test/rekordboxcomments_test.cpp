@@ -8,10 +8,15 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QSemaphore>
+#include <QThread>
+#include <QtConcurrentRun>
 #include <QtEndian>
 #include <rekordbox_pdb.h>
 
 #include "library/rekordbox/commentlab.h"
+#include "util/db/dbconnectionpooled.h"
+#include "util/db/dbconnectionpooler.h"
 
 namespace {
 using namespace mixxx::rekordbox;
@@ -147,6 +152,7 @@ TEST(RekordboxComments, ReferencesEditExistingOrExclusiveNames) {
             if (i == 3) {
                 put16(row, 0x60);
                 put32(row + 4, j + 1);
+                source[row + 8] = 3;
                 source[row + 9] = 10;
             } else {
                 put32(row, j + 1);
@@ -183,6 +189,19 @@ TEST(RekordboxComments, ReferencesEditExistingOrExclusiveNames) {
                   (field == ReferenceField::Artist ? 0x44 : 0x3c));
           EXPECT_TRUE(editReference(shared, 10, field, QStringLiteral("One"), QStringLiteral("X"), true).isEmpty());
           if (field == ReferenceField::Artist) {
+              auto indexed = source;
+              const int artist = 3 * 4096 + 40;
+              indexed.replace(artist + 8, 10, QByteArray(10, 0));
+              indexed[artist + 8] = 9;
+              indexed.replace(artist + 9, 3, "ONE");
+              indexed[artist + 12] = 13;
+              indexed[artist + 13] = 9;
+              indexed.replace(artist + 14, 3, "One");
+              auto switched = indexed;
+              qToLittleEndian<quint32>(2, switched.data() + row + 0x44);
+              EXPECT_EQ(editReference(indexed, 10, field, QStringLiteral("One"), QStringLiteral("Two"), true),
+                      switched);
+              EXPECT_TRUE(editReference(indexed, 10, field, QStringLiteral("One"), QStringLiteral("X"), true).isEmpty());
               shared = source;
               qToLittleEndian<quint32>(1, shared.data() + row + 0x0c);
               EXPECT_TRUE(editReference(shared, 10, field, QStringLiteral("One"), QStringLiteral("X"), true).isEmpty());
@@ -213,6 +232,68 @@ TEST(RekordboxComments, TitleResizePreservesOtherFields) {
     EXPECT_EQ(readComments(international).value(10).title, unicode);
     EXPECT_EQ(editTitle(international, 10, QStringLiteral("Demo"), true), source);
     EXPECT_TRUE(editTitle(source, 10, QString(QChar(0xd800)), true).isEmpty());
+}
+
+TEST(RekordboxComments, LegacyMediaPathSupportsUnicodeWithinRowCapacity) {
+    auto source = exampleDatabase();
+    constexpr int page = 4096;
+    constexpr int row = page + 40;
+    qToLittleEndian<quint32>(1 | (1 << 13), source.data() + page + 24);
+    qToLittleEndian<quint16>(400, source.data() + page + 30);
+    qToLittleEndian<quint16>(1, source.data() + page + 4092);
+    std::fill(source.begin() + row + 136, source.begin() + page + 440, 0);
+    int pos = 136;
+    for (int i = 0; i <= 20; ++i) {
+        qToLittleEndian<quint16>(pos, source.data() + row + 94 + 2 * i);
+        const QByteArray value = i == 20 ? "/Contents/A/B/x.mp3" : "";
+        source[row + pos++] = char(2 * (value.size() + 1) + 1);
+        source.replace(row + pos, value.size(), value);
+        pos += value.size();
+    }
+    const auto oldPath = QStringLiteral("/Contents/A/B/x.mp3");
+    const auto newPath = QString::fromUtf8("/Contents/Björk & Co./Álbum — 東京/x.mp3");
+    ASSERT_EQ(legacyMediaPath(source, 10), oldPath);
+    const auto edited = editLegacyMediaPath(source, 10, oldPath, newPath);
+    ASSERT_FALSE(edited.isEmpty());
+    EXPECT_EQ(legacyMediaPath(edited, 10), newPath);
+    EXPECT_EQ(readComments(edited), readComments(source));
+    EXPECT_EQ(editLegacyMediaPath(edited, 10, newPath, oldPath), source);
+    EXPECT_TRUE(editLegacyMediaPath(source, 10, QStringLiteral("/wrong"), newPath).isEmpty());
+    EXPECT_TRUE(editLegacyMediaPath(source, 10, oldPath, QString(500, QChar('X'))).isEmpty());
+    EXPECT_TRUE(editLegacyMediaPath(source, 10, oldPath, QStringLiteral("/Contents/../x.mp3")).isEmpty());
+}
+
+TEST(RekordboxComments, RealExportLegacyMediaPaths) {
+    const auto path = qEnvironmentVariable("MIXXX_TEST_REKORDBOX_SNAPSHOT");
+    if (path.isEmpty()) {
+        GTEST_SKIP() << "No local export snapshot supplied";
+    }
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto source = file.readAll();
+    const auto rows = readComments(source);
+    ASSERT_FALSE(rows.isEmpty());
+    int accepted = 0;
+    int examined = 0;
+    for (auto it = rows.cbegin(); it != rows.cend() && examined < 30; ++it, ++examined) {
+        const auto previous = legacyMediaPath(source, it.key());
+        const auto slash = std::max(previous.lastIndexOf(QLatin1Char('/')),
+                previous.lastIndexOf(QLatin1Char('\\')));
+        if (slash < 0) {
+            continue;
+        }
+        const auto next = previous.left(slash + 1) + QString::fromUtf8("É & 東京.mp3");
+        const auto edited = editLegacyMediaPath(source, it.key(), previous, next);
+        if (edited.isEmpty()) {
+            continue;
+        }
+        ++accepted;
+        EXPECT_EQ(legacyMediaPath(edited, it.key()), next);
+        EXPECT_EQ(readComments(edited), rows);
+        EXPECT_EQ(edited.size(), source.size());
+    }
+    EXPECT_GT(accepted, 0) << "Examined " << examined << " rows";
+    std::cout << "Legacy path edits accepted: " << accepted << "/" << examined << std::endl;
 }
 
 TEST(RekordboxComments, RealExportSnapshot) {
@@ -544,7 +625,7 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
         EXPECT_EQ(editReference(undoArtist, 142, ReferenceField::Genre,
                           QStringLiteral("Full Mix"), QStringLiteral("Zouk"), true),
                 source);
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 2);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         quint32 titleId = 0;
         for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
             if (it.key() != 142 && it.key() != 124 &&
@@ -568,7 +649,7 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
         ASSERT_TRUE(output.open(QIODevice::ReadOnly));
         EXPECT_EQ(output.readAll(), expectedTitle);
         output.close();
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 3);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         int oldRating = -1;
         QByteArray expectedRating;
         for (int i = 0; i <= 5; ++i) {
@@ -587,7 +668,7 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
                 path) << error.toStdString();
         ASSERT_TRUE(output.open(QIODevice::ReadOnly));
         EXPECT_EQ(output.readAll(), expectedRating);
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 4);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         output.close();
         const auto yearOffset = readComments(expectedRating).value(titleId).rowOffset + 0x50;
         const int oldYear = qFromLittleEndian<quint16>(expectedRating.constData() + yearOffset);
@@ -601,7 +682,7 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
                 << error.toStdString();
         ASSERT_TRUE(output.open(QIODevice::ReadOnly));
         EXPECT_EQ(output.readAll(), expectedYear);
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 5);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         output.close();
         query.prepare(QStringLiteral("INSERT INTO rekordbox_library "
                 "(id,rb_id,title,album,pdb_path) VALUES (4,7,?,'Say My Name',?)"));
@@ -616,7 +697,7 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
                 path) << error.toStdString();
         ASSERT_TRUE(output.open(QIODevice::ReadOnly));
         EXPECT_EQ(output.readAll(), expectedAlbum);
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 6);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         output.close();
         const auto numberOffset = readComments(expectedAlbum).value(titleId).rowOffset + 0x34;
         const auto oldNumber = qFromLittleEndian<quint32>(expectedAlbum.constData() + numberOffset);
@@ -631,7 +712,7 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
                 path) << error.toStdString();
         ASSERT_TRUE(output.open(QIODevice::ReadOnly));
         EXPECT_EQ(output.readAll(), expectedNumber);
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 7);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         output.close();
         EXPECT_TRUE(saveInlineReference(db, 4, ReferenceField::Album,
                             QStringLiteral("Sensualidad"), QStringLiteral("Missing Album"),
@@ -645,9 +726,58 @@ TEST(RekordboxComments, RealExportWriteWorkflow) {
                             QStringLiteral("New title"), backups, true, target, &error)
                             .isEmpty());
         EXPECT_FALSE(error.isEmpty());
-        EXPECT_EQ(QDir(backups).entryList(QDir::Files).size(), 7);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
     }
     QSqlDatabase::removeDatabase(connection);
+}
+
+TEST(RekordboxComments, InlineWritesUseThreadLocalConnection) {
+    QTemporaryDir folder;
+    ASSERT_TRUE(folder.isValid());
+    const auto sourcePath = folder.filePath(QStringLiteral("export.pdb"));
+    QFile source(sourcePath);
+    const auto bytes = exampleDatabase();
+    ASSERT_TRUE(source.open(QIODevice::WriteOnly));
+    ASSERT_EQ(source.write(bytes), bytes.size());
+    source.close();
+
+    mixxx::DbConnection::Params params;
+    params.type = QStringLiteral("QSQLITE");
+    params.filePath = folder.filePath(QStringLiteral("mixxx.sqlite"));
+    const auto pool = mixxx::DbConnectionPool::create(params, QStringLiteral("rekordbox-worker-test"));
+    const mixxx::DbConnectionPooler mainConnection(pool);
+    ASSERT_TRUE(mainConnection.isPooling());
+    const QSqlDatabase db = mixxx::DbConnectionPooled(pool);
+    QSqlQuery query(db);
+    ASSERT_TRUE(query.exec(QStringLiteral("CREATE TABLE rekordbox_library "
+            "(id INTEGER PRIMARY KEY, rb_id INTEGER, title TEXT, comment TEXT, pdb_path TEXT)")));
+    query.prepare(QStringLiteral("INSERT INTO rekordbox_library VALUES(1,10,'Demo','FAST',?)"));
+    query.addBindValue(sourcePath);
+    ASSERT_TRUE(query.exec());
+    query.finish();
+
+    QThreadPool workers;
+    workers.setMaxThreadCount(1);
+    QSemaphore completed;
+    auto* mainThread = QThread::currentThread();
+    auto future = QtConcurrent::run(&workers, [&] {
+        bool saved = false;
+        {
+            const mixxx::DbConnectionPooler connection(pool);
+            if (connection.isPooling() && QThread::currentThread() != mainThread) {
+                const QSqlDatabase workerDb = mixxx::DbConnectionPooled(pool);
+                saved = !saveInlineComment(workerDb, 1, QStringLiteral("FAST"),
+                        QStringLiteral("SLOW INTRO"), folder.path(), true).isEmpty();
+            }
+        }
+        completed.release();
+        return saved;
+    });
+    completed.acquire();
+    ASSERT_TRUE(future.result());
+    ASSERT_TRUE(query.exec(QStringLiteral("SELECT comment FROM rekordbox_library WHERE id = 1")));
+    ASSERT_TRUE(query.next());
+    EXPECT_EQ(query.value(0).toString(), QStringLiteral("SLOW INTRO"));
 }
 
 TEST(RekordboxComments, InlineCopiesAreCumulative) {
@@ -748,23 +878,12 @@ TEST(RekordboxComments, WriteBackAndRecover) {
         const auto result = save(); EXPECT_EQ(result, path) << error.toStdString();
         EXPECT_EQ(readComments(read(path)).value(10).comment, QStringLiteral("FAST INTRO"));
         EXPECT_TRUE(save().isEmpty());
-        const auto files = QDir(backups).entryList(QDir::Files);
-        ASSERT_EQ(files.size(), 3);
-        for (const auto& backup : files) {
-            EXPECT_EQ(read(QDir(backups).filePath(backup)), bytes);
-        }
-        const auto firstVersion = read(path);
         const auto next = saveInlineComment(db, 1, QStringLiteral("FAST INTRO"),
                 QStringLiteral("OUTRO"), backups, true, target, &error);
         ASSERT_EQ(next, path) << error.toStdString();
         EXPECT_EQ(readComments(read(path)).value(10).comment, QStringLiteral("OUTRO"));
         EXPECT_EQ(readComments(read(path)).value(11).comment, QStringLiteral("FAST"));
-        bool foundPrevious = false;
-        const auto updatedFiles = QDir(backups).entryList(QDir::Files);
-        for (const auto& backup : updatedFiles) {
-            foundPrevious |= read(QDir(backups).filePath(backup)) == firstVersion;
-        }
-        EXPECT_TRUE(foundPrevious);
+        EXPECT_TRUE(QDir(backups).entryList(QDir::Files).isEmpty());
         const auto expectedRating = editRating(read(path), 10, 0, 4, true);
         ASSERT_FALSE(expectedRating.isEmpty());
         ASSERT_EQ(saveInlineRating(db, 1, 0, 4, backups, true, target, &error), path)

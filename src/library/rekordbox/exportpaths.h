@@ -6,6 +6,31 @@
 
 namespace mixxx::rekordbox {
 
+inline bool hasOneLibrarySidecars(const QString& path) {
+    return QFileInfo::exists(path + QStringLiteral("-wal")) ||
+            QFileInfo::exists(path + QStringLiteral("-shm")) ||
+            QFileInfo::exists(path + QStringLiteral("-journal"));
+}
+
+inline QString resolveOneLibraryPath(const QDir& device, const QString& path) {
+    auto relative = QDir::fromNativeSeparators(path);
+    if (relative.startsWith(QLatin1Char('/'))) {
+        relative.remove(0, 1);
+    }
+    relative = QDir::cleanPath(relative);
+    if (relative.isEmpty() || relative == QStringLiteral(".") ||
+            relative == QStringLiteral("..") || relative.startsWith(QStringLiteral("../")) ||
+            relative.contains(QChar::Null) || !QDir::isRelativePath(relative)) {
+        return {};
+    }
+#ifdef Q_OS_WIN
+    if (relative.contains(QLatin1Char(':'))) {
+        return {};
+    }
+#endif
+    return device.filePath(relative);
+}
+
 struct ExportPaths {
     QString legacy;
     QString oneLibrary;

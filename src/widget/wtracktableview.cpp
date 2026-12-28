@@ -12,6 +12,7 @@
 #include "library/library.h"
 #include "library/library_prefs.h"
 #include "library/librarytablemodel.h"
+#include "library/rekordbox/rekordboxfeature.h"
 #include "library/searchqueryparser.h"
 #include "library/trackcollection.h"
 #include "library/trackcollectionmanager.h"
@@ -650,6 +651,9 @@ void WTrackTableView::showTrackMenu(const QPoint pos, const QModelIndex& index) 
     }
     m_pTrackMenu->loadTrackModelIndices(indices);
     m_pTrackMenu->updateMenus();
+    if (auto* rekordbox = dynamic_cast<RekordboxPlaylistModel*>(model())) {
+        rekordbox->addMembershipActions(m_pTrackMenu.get(), indices);
+    }
     m_pTrackMenu->setTrackPropertyName(columnNameOfIndex(index));
 
     saveCurrentIndex();
@@ -759,6 +763,8 @@ void WTrackTableView::dragEnterEvent(QDragEnterEvent * event) {
         if (pTrackModel->hasCapabilities(TrackModel::Capability::Reorder)) {
             event->acceptProposedAction();
         }
+    } else if (dynamic_cast<RekordboxPlaylistModel*>(model())) {
+        event->ignore();
     } else if (DragAndDropHelper::dragEnterAccept(*event->mimeData(),
                        "library",
                        true,
@@ -1069,6 +1075,11 @@ void WTrackTableView::moveRows(QList<int> selectedRowsIn, int destRow) {
         return;
     }
     if (selectedRowsIn.isEmpty()) {
+        return;
+    }
+
+    if (auto* rekordbox = dynamic_cast<RekordboxPlaylistModel*>(model())) {
+        rekordbox->reorderTracks(selectedRowsIn, destRow);
         return;
     }
 
