@@ -3,6 +3,7 @@
 
 #include "library/rekordbox/exportpaths.h"
 #include "library/rekordbox/mediapath.h"
+#include "library/rekordbox/timing.h"
 
 #include <algorithm>
 #include <array>
@@ -965,6 +966,7 @@ WriteTarget playlistWriteTarget(const QString& path, bool enabled) {
 
 namespace {
 bool matchesFile(const QString& path, const QByteArray& expected) {
+    const ScopedTiming timing("file verification");
     QFile file(path);
     return file.open(QIODevice::ReadOnly) && file.size() == expected.size() &&
             file.readAll() == expected && file.error() == QFileDevice::NoError;
@@ -977,6 +979,7 @@ bool hasPendingChanges(const QString& path) {
 
 bool replaceVerifiedSource(const WriteTarget& target,
         const QByteArray& oldData, const QByteArray& newData) {
+    const ScopedTiming timing("file replacement");
     if (!target.matchesDevice() || QFileInfo(target.path).isSymLink()) {
         return false;
     }
@@ -989,6 +992,7 @@ bool replaceVerifiedSource(const WriteTarget& target,
 
 bool persistVerifiedSource(const WriteTarget& target, const QByteArray& bytes,
         const QByteArray& edited, const std::function<bool()>& updateLocal, QString* error) {
+    const ScopedTiming timing("persist and verify");
     if (target.readyToWrite && !target.readyToWrite()) {
         if (error) {
             *error = QObject::tr("rekordbox opened during the save. No USB changes were made.");
@@ -1078,6 +1082,7 @@ bool saveLegacyReview(const WriteTarget& target, const LegacyReview& review,
 
 bool savePlaylistChanges(const WriteTarget& target, const QByteArray& original,
         const QByteArray& edited, const QString& settingsDirectory, QString* error) {
+    const ScopedTiming timing("playlist save validation and persistence");
     if (error) {
         error->clear();
     }
@@ -1130,6 +1135,7 @@ static QString saveInlineField(const QSqlDatabase& database,
         const WriteTarget& requestedTarget,
         QString* error,
         const QString& column) {
+    const ScopedTiming timing("metadata save");
     const bool rating = column == QStringLiteral("rating");
     const bool year = column == QStringLiteral("year");
     const bool trackNumber = column == QStringLiteral("tracknumber");
@@ -1199,7 +1205,10 @@ static QString saveInlineField(const QSqlDatabase& database,
     if (!source.open(QIODevice::ReadOnly) || source.size() > (oneLibrary ? 256 : 32) * 1024 * 1024) {
         return {};
     }
-    const auto bytes = source.readAll();
+    const auto bytes = [&] {
+        const ScopedTiming readTiming("read source file");
+        return source.readAll();
+    }();
     if (bytes.size() != source.size() || source.error() != QFileDevice::NoError) {
         return {};
     }

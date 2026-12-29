@@ -24,6 +24,16 @@
 #include <QSqlQuery>
 #include <QTemporaryDir>
 
+class RekordboxModelTestAccess {
+  public:
+    static quint64 add(RekordboxPlaylistModel& model, TrackId id, int column, const QVariant& value) {
+        return model.addPendingEdit(id, column, value);
+    }
+    static void finish(RekordboxPlaylistModel& model, TrackId id, int column, quint64 token) {
+        model.finishPendingEdit(id, column, token);
+    }
+};
+
 namespace {
 
 class RekordboxModelTest : public LibraryTest {
@@ -151,6 +161,18 @@ TEST_F(RekordboxModelTest, StandalonePlaylistModelRejectsEdits) {
     ASSERT_EQ(model.rowCount(), 1);
     const int titleColumn = model.fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_TITLE);
     ASSERT_GE(titleColumn, 0);
+    const auto titleIndex = model.index(0, titleColumn);
+    const auto trackId = model.getTrackId(titleIndex);
+    const auto originalTitle = model.data(titleIndex, Qt::EditRole);
+    const auto firstToken = RekordboxModelTestAccess::add(model, trackId, titleColumn, QStringLiteral("First"));
+    const auto secondToken = RekordboxModelTestAccess::add(model, trackId, titleColumn, QStringLiteral("Second"));
+    EXPECT_EQ(model.data(titleIndex, Qt::EditRole).toString(), QStringLiteral("Second"));
+    EXPECT_TRUE(model.data(titleIndex, Qt::FontRole).value<QFont>().italic());
+    EXPECT_FALSE(model.data(titleIndex, Qt::ToolTipRole).toString().isEmpty());
+    RekordboxModelTestAccess::finish(model, trackId, titleColumn, firstToken);
+    EXPECT_EQ(model.data(titleIndex, Qt::EditRole).toString(), QStringLiteral("Second"));
+    RekordboxModelTestAccess::finish(model, trackId, titleColumn, secondToken);
+    EXPECT_EQ(model.data(titleIndex, Qt::EditRole), originalTitle);
     EXPECT_FALSE(model.flags(model.index(0, titleColumn)).testFlag(Qt::ItemIsEditable));
     EXPECT_FALSE(model.setData(model.index(0, titleColumn), QStringLiteral("Edited")));
     config()->setValue(ConfigKey("[Library]", "EnableRekordboxCommentLab"), true);

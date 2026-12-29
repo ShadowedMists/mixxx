@@ -15,6 +15,7 @@
 #include <QPersistentModelIndex>
 #include <QMessageBox>
 #include <QSettings>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QString>
 #include <QStringList>
@@ -28,6 +29,7 @@
 #include "library/library.h"
 #include "library/queryutil.h"
 #include "library/rekordbox/commentlab.h"
+#include "library/rekordbox/timing.h"
 #ifdef MIXXX_REKORDBOX_ONELIBRARY
 #include "library/rekordbox/onelibrary.h"
 #endif
@@ -1241,6 +1243,66 @@ void RekordboxPlaylistModel::addMembershipActions(QMenu* menu, const QModelIndex
     }
 }
 
+QVariant RekordboxPlaylistModel::rawValue(const QModelIndex& index) const {
+    if (index.isValid() && index.column() != 0 && !m_pendingEdits.isEmpty()) {
+        const auto id = BaseSqlTableModel::rawValue(index.sibling(index.row(), 0)).toInt();
+        const auto it = m_pendingEdits.constFind({id, index.column()});
+        if (it != m_pendingEdits.cend() && !it->isEmpty()) {
+            return it->last().value;
+        }
+    }
+    return BaseSqlTableModel::rawValue(index);
+}
+
+QVariant RekordboxPlaylistModel::data(const QModelIndex& index, int role) const {
+    if (index.isValid() && !m_pendingEdits.isEmpty() &&
+            (role == Qt::FontRole || role == Qt::ToolTipRole)) {
+        const auto id = BaseSqlTableModel::rawValue(index.sibling(index.row(), 0)).toInt();
+        if (m_pendingEdits.contains({id, index.column()})) {
+            if (role == Qt::ToolTipRole) {
+                return tr("Saving Rekordbox edit…");
+            }
+            QFont font;
+            font.setItalic(true);
+            return font;
+        }
+    }
+    return BaseExternalPlaylistModel::data(index, role);
+}
+
+void RekordboxPlaylistModel::notifyPendingEdit(TrackId id, int column) {
+    for (const int row : getTrackRows(id)) {
+        const auto cell = index(row, column);
+        emit dataChanged(cell, cell);
+    }
+}
+
+quint64 RekordboxPlaylistModel::addPendingEdit(TrackId id, int column, const QVariant& value) {
+    const auto token = ++m_nextEditToken;
+    m_pendingEdits[{id.toVariant().toInt(), column}].append({token, value});
+    notifyPendingEdit(id, column);
+    return token;
+}
+
+void RekordboxPlaylistModel::finishPendingEdit(TrackId id, int column, quint64 token) {
+    const auto key = qMakePair(id.toVariant().toInt(), column);
+    auto it = m_pendingEdits.find(key);
+    if (it == m_pendingEdits.end()) {
+        return;
+    }
+    auto& edits = it.value();
+    for (auto edit = edits.begin(); edit != edits.end(); ++edit) {
+        if (edit->token == token) {
+            edits.erase(edit);
+            break;
+        }
+    }
+    if (edits.isEmpty()) {
+        m_pendingEdits.erase(it);
+    }
+    notifyPendingEdit(id, column);
+}
+
 Qt::ItemFlags RekordboxPlaylistModel::flags(const QModelIndex& index) const {
     auto result = BaseExternalPlaylistModel::flags(index);
     if (index.isValid() && index.model() == this &&
@@ -1296,7 +1358,7 @@ bool RekordboxPlaylistModel::setData(
         return false;
     }
     auto* feature = qobject_cast<RekordboxFeature*>(parent());
-    if (!feature || feature->m_playlistWritePending ||
+    if (!feature || feature->m_playlistWritePending || !feature->m_playlistQueue.isEmpty() ||
             feature->m_tracksFuture.isRunning() || feature->m_devicesFuture.isRunning()) {
         return false;
     }
@@ -1304,30 +1366,40 @@ bool RekordboxPlaylistModel::setData(
     const auto field = rating ? Field::Rating : comment ? Field::Comment
             : artist ? Field::Artist : album ? Field::Album : genre ? Field::Genre
             : title ? Field::Title : year ? Field::Year : Field::TrackNumber;
-    feature->queueMetadataEdit(field, localId.toVariant().toInt(),
+    const auto raw = rating ? QVariant(newRating) : (year || trackNumber)
+            ? QVariant(newNumber) : value;
+    const auto token = addPendingEdit(localId, index.column(), raw);
+    feature->queueMetadataEdit(field, localId.toVariant().toInt(), index.column(), token,
             rating ? QString::number(oldRating) : previous,
             rating ? QString::number(newRating) : value.toString(), directory, target);
     return true;
 }
 
-void RekordboxFeature::queueMetadataEdit(MetadataField field, int localId,
+void RekordboxFeature::queueMetadataEdit(MetadataField field, int localId, int column, quint64 token,
         const QString& previous, const QString& value, const QString& directory,
         const mixxx::rekordbox::WriteTarget& target) {
     const auto pool = m_pLibrary->dbConnectionPool();
     ++m_pendingWrites;
+    emit featureTitleChanged(this);
     using Result = QPair<QString, QString>;
     auto* watcher = new QFutureWatcher<Result>(this);
-    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, localId] {
+    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, localId, column, token] {
+        const mixxx::rekordbox::ScopedTiming timing("metadata UI refresh");
         const auto result = watcher->result();
         watcher->deleteLater();
         --m_pendingWrites;
+        emit featureTitleChanged(this);
+        if (!result.first.isEmpty()) {
+            m_trackSource->slotTracksAddedOrChanged({TrackId(QVariant(localId))});
+        }
+        m_pRekordboxPlaylistModel->finishPendingEdit(TrackId(QVariant(localId)), column, token);
         if (result.first.isEmpty()) {
+            discardPlaylistQueue();
             QMessageBox::warning(nullptr, tr("Rekordbox edit"),
                     result.second.isEmpty() ? tr("Could not save. Check the source and field value.")
                                             : result.second);
-        } else {
-            m_trackSource->slotTracksAddedOrChanged({TrackId(QVariant(localId))});
         }
+        QTimer::singleShot(0, this, &RekordboxFeature::drainPlaylistQueue);
     });
     watcher->setFuture(QtConcurrent::run(&m_writePool,
             [pool, field, localId, previous, value, directory, target]() -> Result {
@@ -1375,6 +1447,7 @@ void RekordboxFeature::reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget&
         return;
     }
     ++m_pendingWrites;
+    emit featureTitleChanged(this);
     m_playlistWritePending = true;
     using namespace mixxx::rekordbox;
     auto* preparation = new QFutureWatcher<LegacyReview>(this);
@@ -1384,6 +1457,7 @@ void RekordboxFeature::reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget&
                 const auto review = preparation->result();
                 preparation->deleteLater();
                 --m_pendingWrites;
+                emit featureTitleChanged(this);
                 m_playlistWritePending = false;
                 if (!review.plan.valid) {
                     QMessageBox::warning(nullptr, tr("Review legacy metadata"),
@@ -1412,6 +1486,7 @@ void RekordboxFeature::reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget&
                     return;
                 }
                 ++m_pendingWrites;
+                emit featureTitleChanged(this);
                 m_playlistWritePending = true;
                 using Result = QPair<bool, QString>;
                 auto* watcher = new QFutureWatcher<Result>(this);
@@ -1419,6 +1494,7 @@ void RekordboxFeature::reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget&
                     const auto result = watcher->result();
                     watcher->deleteLater();
                     --m_pendingWrites;
+                    emit featureTitleChanged(this);
                     m_playlistWritePending = false;
                     if (result.first) {
                         QMessageBox::information(nullptr, tr("Review legacy metadata"), tr("Legacy metadata updated and verified."));
@@ -1648,6 +1724,18 @@ RekordboxFeature::RekordboxFeature(
         : BaseExternalLibraryFeature(pLibrary, pConfig, QStringLiteral("rekordbox")),
           m_pSidebarModel(make_parented<TreeItemModel>(this)) {
     m_writePool.setMaxThreadCount(1);
+    if (mixxx::rekordbox::timingCategory().isInfoEnabled()) {
+        auto* heartbeat = new QTimer(this);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        connect(heartbeat, &QTimer::timeout, this, [elapsed]() mutable {
+            const auto gap = elapsed.restart();
+            if (gap > 100) {
+                qCInfo(mixxx::rekordbox::timingCategory) << "UI event loop gap" << gap << "ms";
+            }
+        });
+        heartbeat->start(50);
+    }
     QString tableName = kRekordboxLibraryTable;
     QString idColumn = LIBRARYTABLE_ID;
     QStringList columns = {
@@ -2035,14 +2123,10 @@ void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
         const mixxx::rekordbox::OneLibraryPlaylist& expected,
         const QVector<SelectedTrack>& tracks, int before, quint32 destinationFolder) {
 #ifdef MIXXX_REKORDBOX_ONELIBRARY
-    if (m_pendingWrites) {
-        QMessageBox::information(nullptr, tr("Playlist"), tr("Wait for the current Rekordbox edits to finish."));
-        return;
-    }
     auto* window = QApplication::activeWindow();
     const auto& path = target.path;
     if (target.path.isEmpty() || !target.matchesDevice || !target.readyToWrite ||
-            m_tracksFuture.isRunning() || m_devicesFuture.isRunning()) {
+            m_devicesFuture.isRunning()) {
         QMessageBox::warning(window, tr("Playlist"),
                 tr("Close rekordbox and wait for the device scan before editing."));
         return;
@@ -2061,7 +2145,52 @@ void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
             return;
         }
     }
+    QueuedPlaylistEdit edit{action, target, expected, tracks, before, destinationFolder, name};
+    if (m_pendingWrites || m_playlistWritePending || m_waitingForPlaylistRefresh || m_tracksFuture.isRunning() ||
+            !m_playlistQueue.isEmpty()) {
+        m_playlistQueue.enqueue(std::move(edit));
+        emit featureTitleChanged(this);
+        QTimer::singleShot(0, this, &RekordboxFeature::drainPlaylistQueue);
+        return;
+    }
+    startPlaylistEdit(edit);
+#else
+    Q_UNUSED(action);
+    Q_UNUSED(target);
+    Q_UNUSED(expected);
+    Q_UNUSED(tracks);
+    Q_UNUSED(before);
+    Q_UNUSED(destinationFolder);
+#endif
+}
+
+void RekordboxFeature::drainPlaylistQueue() {
+    if (m_pendingWrites || m_playlistWritePending || m_waitingForPlaylistRefresh || m_tracksFuture.isRunning() ||
+            m_devicesFuture.isRunning() || m_playlistQueue.isEmpty()) {
+        return;
+    }
+    const auto edit = m_playlistQueue.dequeue();
+    emit featureTitleChanged(this);
+    startPlaylistEdit(edit);
+}
+
+void RekordboxFeature::discardPlaylistQueue() {
+    if (!m_playlistQueue.isEmpty()) {
+        m_playlistQueue.clear();
+        emit featureTitleChanged(this);
+        QMessageBox::warning(nullptr, tr("Playlist"),
+                tr("Queued playlist edits were canceled. Reload the device before retrying."));
+    }
+}
+
+void RekordboxFeature::startPlaylistEdit(const QueuedPlaylistEdit& edit) {
+#ifdef MIXXX_REKORDBOX_ONELIBRARY
+    auto [action, target, expected, tracks, before, destinationFolder, requestedName] = edit;
+    const auto path = target.path;
+    auto* window = QApplication::activeWindow();
+    QString name = requestedName;
     ++m_pendingWrites;
+    emit featureTitleChanged(this);
     m_playlistWritePending = true;
     using Prepared = QPair<QByteArray, mixxx::rekordbox::OneLibraryContents>;
     auto* preparation = new QFutureWatcher<Prepared>(this);
@@ -2070,7 +2199,14 @@ void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
         auto prepared = preparation->result();
         preparation->deleteLater();
         --m_pendingWrites;
-        m_playlistWritePending = false;
+        emit featureTitleChanged(this);
+        bool scheduled = false;
+        const auto cleanup = qScopeGuard([this, &scheduled] {
+            if (!scheduled) {
+                m_playlistWritePending = false;
+                discardPlaylistQueue();
+            }
+        });
         auto* window = QApplication::activeWindow();
         const auto& original = prepared.first;
         const auto& contents = prepared.second;
@@ -2225,6 +2361,7 @@ void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
             return;
         }
         ++m_pendingWrites;
+        emit featureTitleChanged(this);
         m_playlistWritePending = true;
         using Result = QPair<bool, QString>;
         auto* watcher = new QFutureWatcher<Result>(this);
@@ -2232,20 +2369,34 @@ void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
         const auto playlistId = current.id;
         const auto parentId = expected.id;
         connect(watcher, &QFutureWatcher<Result>::finished, this,
-                [this, watcher, action, devicePath, playlistId, parentId, name] {
+                [this, watcher, action, devicePath, playlistId, parentId, name, current] {
                     const auto result = watcher->result();
                     watcher->deleteLater();
                     --m_pendingWrites;
+                    emit featureTitleChanged(this);
                     m_playlistWritePending = false;
                     if (!result.first) {
+                        discardPlaylistQueue();
                         QMessageBox::warning(nullptr, tr("Playlist"),
                                 result.second.isEmpty() ? tr("Could not save the playlist.") : result.second);
-                    } else if (action == PlaylistAction::Create) {
-                        refreshDevice(devicePath, 0, parentId, name);
                     } else {
-                        refreshDevice(devicePath, action == PlaylistAction::Delete ? 0 : playlistId);
+                        if (action == PlaylistAction::Rename) {
+                            for (auto& queued : m_playlistQueue) {
+                                if (queued.target.path == devicePath && queued.expected.id == playlistId &&
+                                        queued.expected.name == current.name) {
+                                    queued.expected.name = name;
+                                }
+                            }
+                        }
+                        if (action == PlaylistAction::Create) {
+                            refreshDevice(devicePath, 0, parentId, name);
+                        } else {
+                            refreshDevice(devicePath, action == PlaylistAction::Delete ? 0 : playlistId);
+                        }
+                        QTimer::singleShot(0, this, &RekordboxFeature::drainPlaylistQueue);
                     }
                 });
+        scheduled = true;
         watcher->setFuture(QtConcurrent::run(&m_writePool,
                 [target, original, directory, action, expected, current, name, ordered, destinationFolder, before]() -> Result {
                     using namespace mixxx::rekordbox;
@@ -2322,17 +2473,13 @@ void RekordboxFeature::editDevicePlaylist(PlaylistAction action,
         return {original, contents};
     }));
 #else
-    Q_UNUSED(action);
-    Q_UNUSED(target);
-    Q_UNUSED(expected);
-    Q_UNUSED(tracks);
-    Q_UNUSED(before);
-    Q_UNUSED(destinationFolder);
+    Q_UNUSED(edit);
 #endif
 }
 
 void RekordboxFeature::refreshDevice(const QString& path, quint32 playlistId,
         quint32 parentId, const QString& createdName) {
+    const mixxx::rekordbox::ScopedTiming timing("device UI refresh scheduling");
     auto* root = m_pSidebarModel->getRootItem();
     for (int i = 0; i < root->childRows(); ++i) {
         auto* child = root->child(i);
@@ -2350,7 +2497,13 @@ void RekordboxFeature::refreshDevice(const QString& path, quint32 playlistId,
         m_pSidebarModel->removeRows(i, 1);
         m_pSidebarModel->insertTreeItemRows(std::move(replacement), i);
         const QPersistentModelIndex deviceIndex(m_pSidebarModel->index(i, 0));
+        m_waitingForPlaylistRefresh = true;
+        const auto generation = m_trackScanGeneration;
         selectAndActivate(deviceIndex);
+        if (m_trackScanGeneration == generation) {
+            m_waitingForPlaylistRefresh = false;
+            discardPlaylistQueue();
+        }
         if ((playlistId || !createdName.isEmpty()) && m_tracksFutureWatcher.isStarted()) {
             connect(&m_tracksFutureWatcher, &QFutureWatcher<QString>::finished, this,
                     [this, deviceIndex, device, playlistId, parentId, createdName] {
@@ -2378,6 +2531,7 @@ void RekordboxFeature::refreshDevice(const QString& path, quint32 playlistId,
         }
         return;
     }
+    discardPlaylistQueue();
     activate();
 }
 
@@ -2433,7 +2587,8 @@ RekordboxFeature::createPlaylistModelForPlaylist(const QVariant& data) {
 }
 
 QVariant RekordboxFeature::title() {
-    return m_title;
+    const auto pending = m_pendingWrites + m_playlistQueue.size();
+    return pending ? tr("%1 · %2 pending").arg(m_title).arg(pending) : m_title;
 }
 
 bool RekordboxFeature::isSupported() {
@@ -2563,6 +2718,7 @@ void RekordboxFeature::activateChild(const QModelIndex& index) {
         }
 
         // Let a worker thread do the XML parsing
+        ++m_trackScanGeneration;
         m_tracksFuture = QtConcurrent::run(parseDeviceDB, static_cast<Library*>(parent())->dbConnectionPool(), item);
         m_tracksFutureWatcher.setFuture(m_tracksFuture);
 
@@ -2654,6 +2810,11 @@ void RekordboxFeature::onRekordboxDevicesFound() {
 }
 
 void RekordboxFeature::onTracksFound() {
+    const mixxx::rekordbox::ScopedTiming timing("device import UI refresh");
+    const auto resumeQueue = qScopeGuard([this] {
+        m_waitingForPlaylistRefresh = false;
+        QTimer::singleShot(0, this, &RekordboxFeature::drainPlaylistQueue);
+    });
     qDebug() << "onTracksFound";
     m_pSidebarModel->triggerRepaint();
 

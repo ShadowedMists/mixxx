@@ -1,4 +1,5 @@
 #include "library/rekordbox/onelibrarycodec.h"
+#include "library/rekordbox/timing.h"
 
 #include <algorithm>
 #include <openssl/crypto.h>
@@ -115,6 +116,7 @@ bool validSize(const QByteArray& data) {
 }
 
 QByteArray decryptOneLibrary(const QByteArray& encrypted) {
+    const ScopedTiming timing("decrypt");
     if (!validSize(encrypted)) {
         return {};
     }
@@ -148,6 +150,7 @@ QByteArray decryptOneLibrary(const QByteArray& encrypted) {
 }
 
 QByteArray encryptOneLibrary(const QByteArray& sqlite, const QByteArray& original) {
+    const ScopedTiming timing("encrypt");
     if (!validSize(sqlite) || !validSize(original) ||
             !sqlite.startsWith(QByteArray("SQLite format 3\0", 16)) ||
             qFromBigEndian<quint16>(sqlite.constData() + 16) != kPageSize ||

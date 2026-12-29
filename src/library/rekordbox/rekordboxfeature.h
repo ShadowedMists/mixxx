@@ -27,6 +27,7 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QThreadPool>
+#include <QQueue>
 #include <QStringListModel>
 #include <QtConcurrentRun>
 #include <fstream>
@@ -34,6 +35,8 @@
 #include "library/baseexternallibraryfeature.h"
 #include "library/baseexternalplaylistmodel.h"
 #include "library/baseexternaltrackmodel.h"
+#include "library/rekordbox/commentlab.h"
+#include "library/rekordbox/onelibrary.h"
 #include "library/treeitemmodel.h"
 #include "util/parented_ptr.h"
 
@@ -56,6 +59,7 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
             UserSettingsPointer settings);
     Capabilities getCapabilities() const override;
     void reorderTracks(const QList<int>& rows, int before);
+    QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     Qt::ItemFlags flags(const QModelIndex& index) const override;
     bool setData(const QModelIndex& index,
             const QVariant& value,
@@ -67,8 +71,20 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
 
   protected:
     void initSortColumnMapping() override;
+    QVariant rawValue(const QModelIndex& index) const override;
 
   private:
+    friend class RekordboxFeature;
+    friend class RekordboxModelTestAccess;
+    struct PendingEdit {
+        quint64 token;
+        QVariant value;
+    };
+    quint64 addPendingEdit(TrackId id, int column, const QVariant& rawValue);
+    void finishPendingEdit(TrackId id, int column, quint64 token);
+    void notifyPendingEdit(TrackId id, int column);
+    QMap<QPair<int, int>, QList<PendingEdit>> m_pendingEdits;
+    quint64 m_nextEditToken = 0;
     const UserSettingsPointer m_commentSettings;
     const QSharedPointer<BaseTrackCache> m_commentCache;
 };
@@ -106,7 +122,7 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
   private:
     friend class RekordboxPlaylistModel;
     enum class MetadataField { Comment, Rating, Artist, Album, Genre, Title, Year, TrackNumber };
-    void queueMetadataEdit(MetadataField field, int localId, const QString& previous,
+    void queueMetadataEdit(MetadataField field, int localId, int column, quint64 token, const QString& previous,
             const QString& value, const QString& directory,
             const mixxx::rekordbox::WriteTarget& target);
     void reviewLegacyMetadata(const mixxx::rekordbox::WriteTarget& target);
@@ -116,6 +132,15 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
         int position;
         QString location;
     };
+    struct QueuedPlaylistEdit {
+        PlaylistAction action;
+        mixxx::rekordbox::WriteTarget target;
+        mixxx::rekordbox::OneLibraryPlaylist expected;
+        QVector<SelectedTrack> tracks;
+        int before;
+        quint32 destinationFolder;
+        QString name;
+    };
     void addMembershipActions(QMenu* menu, const QModelIndexList& indices);
     bool editingEnabled() const;
     QVector<SelectedTrack> selectedTracks(const QModelIndexList& indices) const;
@@ -124,6 +149,9 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
             const mixxx::rekordbox::OneLibraryPlaylist& expected,
             const QVector<SelectedTrack>& tracks = {}, int before = -1,
             quint32 destinationFolder = 0);
+    void startPlaylistEdit(const QueuedPlaylistEdit& edit);
+    void drainPlaylistQueue();
+    void discardPlaylistQueue();
     void refreshDevice(const QString& path, quint32 playlistId = 0,
             quint32 parentId = 0, const QString& createdName = {});
     QString formatRootViewHtml() const;
@@ -140,6 +168,9 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
     QThreadPool m_writePool;
     int m_pendingWrites = 0;
     bool m_playlistWritePending = false;
+    QQueue<QueuedPlaylistEdit> m_playlistQueue;
+    bool m_waitingForPlaylistRefresh = false;
+    quint64 m_trackScanGeneration = 0;
     QString m_title;
     QString m_activeDevicePath;
     quint32 m_activePlaylistId = 0;

@@ -1,5 +1,6 @@
 #include "library/rekordbox/onelibrary.h"
 #include "library/rekordbox/onelibrarycodec.h"
+#include "library/rekordbox/timing.h"
 
 #include <QSet>
 #include <QSqlDatabase>
@@ -15,6 +16,7 @@ namespace mixxx::rekordbox {
 namespace {
 bool withDatabase(const QByteArray& plain, bool writable,
         const std::function<bool(QSqlDatabase&)>& operation, QByteArray* updated = nullptr) {
+    const ScopedTiming timing(writable ? "sqlite mutate and validate" : "sqlite read and validate");
     if (plain.isEmpty()) {
         return false;
     }
@@ -89,6 +91,7 @@ bool uniquePlaylistName(QSqlDatabase& db, quint32 parent, const QString& name, q
 
 QByteArray mutatePlaylists(const QByteArray& encrypted,
         const std::function<bool(QSqlDatabase&)>& operation) {
+    const ScopedTiming timing("playlist mutation");
     QByteArray updated;
     const bool success = withDatabase(decryptOneLibrary(encrypted), true, [&](QSqlDatabase& db) {
         if (!db.transaction()) {
@@ -220,6 +223,7 @@ OneLibraryContents readOneLibrary(const QByteArray& encrypted) {
 QByteArray editOneLibrary(const QByteArray& encrypted, quint32 id,
         const QString& field, const QVariant& previous, const QVariant& value,
         const QString& previousPath, const QString& newPath) {
+    const ScopedTiming timing("metadata mutation");
     const bool artist = field == QStringLiteral("artist");
     const bool album = field == QStringLiteral("album");
     const bool genre = field == QStringLiteral("genre");

@@ -52,12 +52,31 @@ sidebar, table, context menus and status area.
 
 ## Performance work in priority order
 
-The current [playlist handler](src/library/rekordbox/rekordboxfeature.cpp)
-reads the database on the UI thread. [OneLibrary operations](src/library/rekordbox/onelibrary.cpp)
+The [playlist handler](src/library/rekordbox/rekordboxfeature.cpp)
+uses a serialized background pool for writes. [OneLibrary operations](src/library/rekordbox/onelibrary.cpp)
 decrypt, validate, edit, re-encrypt and verify it. The [save path](src/library/rekordbox/commentlab.cpp)
 checks the source, replaces the file and reads it back. The device refresh clears
 cached tables and rebuilds the sidebar branch before a background parse.
 The relative cost of CPU work, USB I/O and refresh is still unknown.
+
+Enable diagnostic timing before launching Mixxx with
+`QT_LOGGING_RULES=mixxx.rekordbox.timing.info=true`. Launch with
+`--log-level info` to also see timings on the console. The log reports elapsed
+milliseconds for nested operations, including encryption, SQLite work, file
+replacement and verification, and UI refresh. A 50 ms UI heartbeat reports
+gaps over 100 ms. Timings overlap and should not be added together. Logging
+can affect measurements, so compare against a run with diagnostics disabled.
+Two manual metadata saves on the FAT32 test USB took 3,754 and 4,293 ms.
+File replacement took 3,139 and 3,660 ms respectively. Metadata processing
+took 413 and 427 ms, and the UI completion handler took under 1 ms. The
+original database hashes were restored afterward. Playback under load and
+larger-library measurements remain pending.
+
+A subsequent desktop playback smoke test loaded a track from the test USB
+and saved and restored its comment while the deck position advanced. Saves
+took 1,188 and 2,216 ms. The original database hashes were restored. This
+test did not measure audio underruns or controller latency and did not cover
+the 15-minute live-set target.
 
 ### P0 · Live-set acceptance test
 
@@ -91,7 +110,7 @@ baseline and a 15-minute run with edits. Play from the USB being edited.
    events separately from total save time. Run repeated rename, track drop,
    reorder and metadata edits against comparable local and USB libraries.
    Record typical and worst observed times, database size and build configuration.
-2. [ ] **Move slow work off the UI thread.** Capture the requested change, stable
+2. [x] **Move slow work off the UI thread.** Capture the requested change, stable
    IDs and expected state on the UI thread. Use a background worker with its own
    database connection. Keep dialogs and model updates on the UI thread.
    Allow one active writer per device. Recheck identity and source state before
@@ -102,7 +121,14 @@ baseline and a 15-minute run with edits. Play from the USB being edited.
    controls respond throughout, playback stays uninterrupted, failed edits are
    visible and stale results never update a replacement device.
 
-4. [ ] **Queue consecutive edits per device.** Apply pending changes in order
+4. [ ] **Queue consecutive edits per device.** Metadata values now appear
+   immediately in the table, with pending values italicized. Earlier completions
+   preserve newer pending values. Playlist requests now wait for the active
+   write and device refresh. Renames update queued references to the same
+   playlist. The sidebar title shows pending writes and queued requests without
+   changing selection. A failed operation cancels the remaining requests. Playlist
+   changes still appear after refresh and stale reorder positions require a
+   retry. Apply pending changes in order
    to the displayed model. Serialize USB writes per device. Make outstanding
    writes visible before eject or shutdown. Test rapid reorders, rename followed
    by deletion, repeated tracks and failure halfway through a queue.

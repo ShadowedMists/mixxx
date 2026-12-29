@@ -51,6 +51,9 @@ void SidebarModel::addLibraryFeature(LibraryFeature* pFeature) {
             this,
             &SidebarModel::slotFeatureSelect);
 
+    connect(pFeature, &LibraryFeature::featureTitleChanged,
+            this, &SidebarModel::featureRenamed);
+
     QAbstractItemModel* model = pFeature->sidebarModel();
 
     connect(model,
